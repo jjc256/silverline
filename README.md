@@ -1,0 +1,94 @@
+# Silverline
+
+Silverline is an on-device iPhone camera and virtual film darkroom built in Swift 6, SwiftUI, AVFoundation, Core Image and Metal. It targets iOS 18.2 and later. This personal project was inspired by [AaronFilm](https://apps.apple.com/us/app/aaronfilm/id6834455803). See the [project page with photographs](https://jiming-chen.github.io/projects/silverline/).
+
+## Run on iPhone
+
+1. Open `FilmCamera.xcodeproj` in Xcode and select the **Silverline** scheme.
+2. For a physical iPhone, select a development team under **Signing & Capabilities** and set a unique bundle identifier if needed.
+3. Run the app and grant camera access. Tap an optical zoom stop or pinch the finder. The app switches physical rear lenses at the device-reported optical thresholds. Between stops, it saves the original sensor capture and records a central crop for development. Use the flip-camera button for selfies, or either volume button to trigger the shutter while the camera is ready. Tap the subject to meter for it when a bright light is in frame. The camera prefers Bayer RAW and asks before using an available fallback.
+4. Open **Light table**, tap the frame, choose a **Film stock**, and tap **Develop frame**. To try another stock on the same original, choose it and tap **Redevelop**. Use **Select frames** in the light-table menu to develop a group with one stock. Open **Development settings** to choose literal or equivalent sampling.
+5. If a scan is too dark or flat, open **Scan adjustments**, adjust **Brightness** or **Contrast**, and redevelop the same capture. **Balance indoor exposure** applies a bounded correction based on center-frame luminance.
+6. Tap **Save to Photos** on a developed frame to add the positive scan to Photos. To remove a frame and its originals and scans from Silverline, tap **Delete frame** or long-press a tile.
+7. Tap a photo to view it full-screen. Pinch or double-tap to zoom, and pan to explore. Select **Inspect** in the full-screen positive to locate a grain microscope sample, or use the **Microscope** button to start in the center.
+
+A simulator cannot test Bayer capture. Use **Add test frame** from the camera fallback screen or the light-table menu. The synthetic scene contains a 21-step wedge, white and colored emitters, and a slanted edge.
+
+## What the engine does
+
+The decoder uses Apple's system RAW demosaic and camera color calibration. It disables the available sharpening, denoising, gamut mapping, and local tone mapping controls and renders extended linear sRGB using the DNG's as-shot white balance. The 3:2 frame defaults to about 3 MP. **Development settings → Scan size** offers up to 6 MP or 12 MP where device memory allows. Resolution is capped by the source size. Processed HEIC is inverse-transfer linearized for the simulation and stays labeled as a processed input. The reported clipping proxy counts linear RGB values at or above 1. It measures scene highlights and can include unclipped values. Reports also count out-of-gamut and nonfinite pixels separately.
+
+The Metal pipeline reconstructs a nonnegative surrogate spectrum at 16 evenly spaced wavelengths from 380 to 720 nm. The basis reproduces linear sRGB's CIE XYZ values under the tabulated observer. An RGB camera can admit multiple spectra with the same color. The reconstructed spectrum is one plausible representative. Phase reverses the wavelength axis before transport.
+
+Wavelength-dependent emulsion scattering and a separable base return model apply Fresnel reflection and round-trip attenuation. A yellow-filter term absorbs short wavelengths ahead of the red and green emulsion layers. Red, green and blue emulsion systems each contain faster, larger and slower, smaller crystals. Argent and Reportage use two panchromatic silver populations. Activation uses a thresholded Poisson probability and long virtual shutter times use a stock-dependent reciprocity loss.
+
+Crystal positions deposit mass across a 2×2 subcell grid. Cloud footprints depend on crystal area and physical scale, and collection crosses cell boundaries. A broader inhibitor kernel uses neighboring and interlayer exposure to model local development inhibition. Crowded clouds saturate with an additional exhaustion term. The scanner integrates dye absorption and clear-base transmission across the same 16 wavelengths, then applies a fixed stock-specific print curve. The positive scan calibrates color separation from the modeled response around neutral gray. The negative retains the spectral dye crossover.
+
+Literal evaluates the full stock population. Equivalent uses at most 64 crystals per cell and scales the stochastic residual. The microscope can show fast or slow populations along with their size and activation. The cloud model is coarse subcell integration, and the dye and inhibitor coefficients are original approximations.
+
+A captured frame stores the original and a stock snapshot in Application Support. An interrupted run returns as paused. Exposure and dye checkpoints are stored atomically at stage boundaries. Finished scan files use 8-bit sRGB. Reports include settings, seed, stage timing, thermal states and error information, with no location field or image attachment. Originals remain available separately. Capture and development run locally.
+
+## Metering and multiple exposure
+
+- **Matrix** weighs the frame and checks bright regions and saturated colors for highlight headroom. **Center-weighted** emphasizes the central circle. **Spot** meters near the point you tap and displays estimated preview luma.
+- Tap the lock or hold the viewfinder to toggle exposure lock. You can recompose with the locked exposure.
+- On supported Bayer RAW lenses, choose **Bracket** in auto exposure. One shutter press saves three separate DNG frames. The Light Table labels them with their bracket offsets.
+- In the Light Table menu, choose **Select frames**, select two original photos with the same orientation, and tap **Multiple exposure**. By default each shot contributes half its scene-linear exposure. **Create frame** copies both sources into a single frame you can develop with any stock.
+
+## Film stocks
+
+Start with **Daybreak 200** for general photos, then redevelop the same capture with another stock to compare.
+
+- **Daybreak 200** warms up sunny snapshots and everyday daylight.
+- **Velvet 400** lifts dark tones and softens color and contrast for portraits, window light, and overcast days.
+- **Summit 100** gives bright travel and landscape photos more vivid color, deep shadows, and fine grain.
+- **Reportage 1600** gives black-and-white night scenes and silhouettes coarser grain and darker shadows.
+
+- **Nightshift 640** models tungsten color negative with the anti-halation backing removed. Bright white and red lights can cast warm halos.
+- **Phase 640** reverses the broad wavelength bands before light travels through the film. Blue lights can produce stronger halos, and colors can shift substantially.
+- **Argent 400** uses a panchromatic black-and-white emulsion with retained silver and anti-halation backing.
+
+All stocks, manual controls, DNG import, batch development, and exports are available in the local app.
+
+## Verification
+
+With an iOS simulator booted and your full Xcode selected, run from this directory.
+
+```sh
+xcodebuild -project FilmCamera.xcodeproj -scheme Silverline -sdk iphonesimulator \
+  -configuration Debug -derivedDataPath /tmp/silverline-build CODE_SIGNING_ALLOWED=NO build
+python3 Tests/simulator_smoke.py /tmp/silverline-build/Build/Products/Debug-iphonesimulator/Silverline.app
+```
+
+The smoke test runs real Metal development against the synthetic scene and checks the spectral band count, emulsion populations and workload. It checks neutral gray color and exposure, image and data exports, fixed-seed repeatability, halo direction under wavelength reversal, literal black-and-white development and recovery from a simulated interrupted manifest with a valid exposure checkpoint. Each test run uses a fixture library separate from the app's regular library.
+
+### macOS renderer
+
+The command-line renderer runs the same Metal kernels and DNG decoder. It takes a DNG or a synthetic chart, a new output directory, and a stock ID (see `FilmCamera/Resources/Stocks.json`). Add `--literal` to evaluate the full crystal count.
+
+```sh
+Tools/render/build.sh /tmp/silverline-render
+/tmp/silverline-render FilmCamera/Resources --chart /tmp/silverline-chart nightshift
+```
+
+### Numerical calibration
+
+```sh
+Tools/calibrate/build.sh /tmp/silverline-measure
+/tmp/silverline-measure FilmCamera/Resources
+/tmp/silverline-render FilmCamera/Resources --chart /tmp/silverline-chart-measured nightshift
+```
+
+The renderer prints its run directory. Pass that directory as the second argument to `/tmp/silverline-measure FilmCamera/Resources` to compare CPU and Metal optical exposures at selected chart pixels. Run `python3 Tools/calibrate/scan_metrics.py RUN_DIRECTORY` for 21-step brightness, RMS scan grain, and reflected-light measurements. `python3 Tools/calibrate/dng_reference.py --self-test` checks a separate Bayer sensor normalizer and bilinear reference for small uncompressed strip DNGs.
+
+The public CIE observer supplies the colorimetry reference. The run metrics verify the implemented model's behavior on synthetic input. The original stock coefficients still need fitting to measured negatives and scans.
+
+### References
+
+- International Commission on Illumination, *Colour-matching functions of CIE 1931 standard colorimetric observer* (2019), DOI 10.25039/CIE.DS.xvudnb9b. The interpolated observer and fitted spectral tables are distributed under CC BY-SA 4.0. `Tools/calibrate/fit_spectral_basis.py` reproduces the adaptation from the official CSV. [CIE dataset](https://www.cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+- Kodak's film reference and processing guides describe multilayer emulsions, backing, dye formation, and sensitometry. Silverline uses original coefficient sets. [Film reference guide](https://www.kodak.com/content/products-brochures/Film/kodak-essential-reference-guide-for-filmmakers.pdf) · [Processing guide](https://www.kodak.com/content/products-brochures/Film/Processing-KODAK-Motion-Picture-Films-Module-7.pdf)
+- Newson, Faraj, Galerne, and Delon describe a stochastic grain model over the image plane. [Realistic Film Grain Rendering](https://edit.ipol.im/pub/art/2017/192/)
+
+## Remaining work
+
+Calibrate stock sensitometry, dye spectra, grain RMS and spatial spectrum, halation, and MTF against measurements from real film. The current RGB reconstruction cannot distinguish metamers. Apple Core Image still decodes compressed iPhone Bayer and ProRAW captures. The independent reference decoder supports the uncompressed Bayer subset and does not handle gain maps, compressed DNG, or camera color conversion. A complete CPU development and scan renderer, 3-D emulsion transport, chemical diffusion and density measurements, and thermal and memory benchmarks across physical devices remain open. Stage checkpoints preserve completed exposure and development. An interrupted stage restarts at its first tile.

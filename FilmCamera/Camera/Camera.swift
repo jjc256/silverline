@@ -1,0 +1,601 @@
+@preconcurrency import AVFoundation
+import Foundation
+import ImageIO
+import Observation
+import UIKit
+
+enum MeteringMode: String, CaseIterable, Identifiable, Sendable {
+    case matrix = "Matrix", center = "Center-weighted", spot = "Spot"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .matrix: "rectangle.split.3x3"
+        case .center: "circle.circle"
+        case .spot: "scope"
+        }
+    }
+}
+
+struct Lens: Identifiable, Sendable {
+    let id, name: String
+    let front: Bool
+    let opticalZoom: CGFloat
+}
+
+struct Shot: Sendable {
+    let data: Data
+    let preview: Data?
+    let input: Input
+    let info: CaptureInfo
+}
+
+@MainActor @Observable final class Camera {
+    let hardware = CameraHardware()
+    var lenses: [Lens] = []
+    var selected = ""
+    var zoom: CGFloat = 1
+    private var zooming = false
+
+    var rearLenses: [Lens] { lenses.filter { !$0.front }.sorted { $0.opticalZoom < $1.opticalZoom } }
+    var isFront: Bool { lenses.first { $0.id == selected }?.front == true }
+    var minimumZoom: CGFloat { isFront ? 1 : rearLenses.first?.opticalZoom ?? 1 }
+    var maximumZoom: CGFloat { isFront ? 3 : max(3, (rearLenses.last?.opticalZoom ?? 1) * 3) }
+    var cropFactor: CGFloat {
+        let optical = lenses.first { $0.id == selected }?.opticalZoom ?? 1
+        return max(1, zoom / optical)
+    }
+
+    func setZoom(_ requested: CGFloat) async {
+        guard input != nil, (!busy || zooming), requested.isFinite else { return }
+        zoom = min(maximumZoom, max(minimumZoom, requested))
+        hardware.setMeterCrop(cropFactor)
+        guard !isFront, !zooming else { return }
+        zooming = true
+        defer { zooming = false }
+        while let target = rearLenses.last(where: { $0.opticalZoom <= zoom }),
+              target.id != selected {
+            await select(target.id, retainZoom: true)
+            guard input != nil else { break }
+        }
+    }
+    var input: Input?
+    var status = "Starting camera…"
+    var busy = false
+    var bias: Float = 0
+    var fallbackAllowed = false
+    var histogram: [Double] = []
+    var metering = MeteringMode.matrix
+    var exposureLocked = false
+    var bracket: Float = 0
+    var supportsBracket = false
+    var meterReading: Int?
+    private var captureRotation: AVCaptureDevice.RotationCoordinator?
+    private var spotPoint = CGPoint(x: 0.5, y: 0.5)
+
+    func configureMeter(manual: Bool) {
+        hardware.setMeter(metering, point: spotPoint, enabled: !manual)
+    }
+
+    func aim(_ point: CGPoint, manual: Bool) {
+        guard !busy, !manual else { return }
+        spotPoint = point
+        hardware.focus(point)
+        configureMeter(manual: manual)
+    }
+
+    func toggleExposureLock() {
+        guard !busy else { return }
+        Task { exposureLocked = await hardware.setExposureLock(!exposureLocked) }
+    }
+
+    var canCapture: Bool {
+        guard !busy, !zooming, let input else { return false }
+        return input == .bayer || fallbackAllowed
+    }
+
+    func start() async {
+        lenses = hardware.lenses()
+        guard let lens = lenses.first(where: { $0.name == "Wide" }) ?? lenses.first else {
+            status = "No camera is available on this device."
+            return
+        }
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
+            status = "Camera access is off. You can enable it in Settings."
+            return
+        }
+        await select(selected.isEmpty ? lens.id : selected, retainZoom: !selected.isEmpty)
+    }
+
+    func select(_ id: String, retainZoom: Bool = false) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            input = try await hardware.configure(id: id)
+            selected = id
+            if !retainZoom { zoom = lenses.first { $0.id == id }?.opticalZoom ?? 1 }
+            hardware.setMeterCrop(cropFactor)
+            captureRotation = hardware.captureDevice(id: id).map {
+                AVCaptureDevice.RotationCoordinator(device: $0, previewLayer: nil)
+            }
+            exposureLocked = false
+            supportsBracket = await hardware.bracketAvailable()
+            if !supportsBracket { bracket = 0 }
+            // Choosing the selfie camera explicitly opts into its labeled processed capture when RAW is unavailable.
+            fallbackAllowed = lenses.first(where: { $0.id == id })?.front == true
+            status = input == .bayer ? "Bayer RAW" : "This lens and capture format do not expose Bayer RAW."
+        } catch {
+            input = nil
+            status = error.localizedDescription
+        }
+    }
+
+    func capture(useBracket: Bool) async throws -> [Shot] {
+        guard let input, canCapture else {
+            throw FilmError.message("Select an available capture format.")
+        }
+        busy = true
+        defer { busy = false }
+        guard let captureRotation else { throw FilmError.message("The camera orientation is unavailable.") }
+        return try await hardware.capture(bias: bias, expected: input, bracket: useBracket ? bracket : 0,
+                                          rotationAngle: captureRotation.videoRotationAngleForHorizonLevelCapture, cropFactor: cropFactor)
+    }
+
+    func refreshHistogram() async {
+        let (bins, reading) = await hardware.readHistogram()
+        histogram = bins
+        meterReading = reading
+    }
+}
+
+final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "silverline.capture", qos: .userInitiated)
+    private let output = AVCapturePhotoOutput()
+    private let meter = AVCaptureVideoDataOutput()
+    private var bins: [Double] = []
+    private var mode = MeteringMode.matrix
+    private var spot = CGPoint(x: 0.5, y: 0.5)
+    private var meteringEnabled = true
+    private var meterCrop: CGFloat = 1
+    private var userBias: Float = 0
+    private var correction: Float = 0
+    private var lastMeterUpdate: CFTimeInterval = 0
+    private var reading: Int?
+    private var device: AVCaptureDevice?
+    private var pending: [Int64: PhotoReceiver] = [:]
+
+    private func devices() -> [AVCaptureDevice] {
+        let rear = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera,
+                                                                  .builtInTelephotoCamera], mediaType: .video, position: .back).devices
+        let front = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        return rear + (front.map { [$0] } ?? [])
+    }
+
+    func captureDevice(id: String) -> AVCaptureDevice? {
+        devices().first { $0.uniqueID == id }
+    }
+
+    func lenses() -> [Lens] {
+        let physical = devices()
+        // Read the manufacturer's optical switch points from the virtual
+        // camera, but capture from each constituent directly to retain Bayer RAW.
+        let virtual = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+        var optical: [String: CGFloat] = [:]
+        if let virtual {
+            let stops = [CGFloat(1)] + virtual.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+            if let wideIndex = virtual.constituentDevices.firstIndex(where: { $0.deviceType == .builtInWideAngleCamera }),
+               stops.indices.contains(wideIndex) {
+                for (device, stop) in zip(virtual.constituentDevices, stops) {
+                    optical[device.uniqueID] = stop / stops[wideIndex]
+                }
+            }
+        }
+        let wide = physical.first { $0.position == .back && $0.deviceType == .builtInWideAngleCamera }
+        let wideFOV = Double(wide?.activeFormat.videoFieldOfView ?? 0)
+        return physical.map { device in
+            let name = switch device.deviceType {
+            case .builtInUltraWideCamera: "Ultra Wide"
+            case .builtInTelephotoCamera: "Telephoto"
+            default: "Wide"
+            }
+            let front = device.position == .front
+            let fov = Double(device.activeFormat.videoFieldOfView)
+            let nominal = device.deviceType == .builtInUltraWideCamera ? 0.5 : device.deviceType == .builtInTelephotoCamera ? 3.0 : 1.0
+            let estimated = wideFOV > 0 && fov > 0
+                ? (tan(wideFOV * .pi / 360) / tan(fov * .pi / 360) * 10).rounded() / 10 : nominal
+            let factor = front || device.deviceType == .builtInWideAngleCamera ? 1 : optical[device.uniqueID] ?? CGFloat(estimated)
+            return Lens(id: device.uniqueID, name: front ? "Selfie" : name, front: front, opticalZoom: factor)
+        }
+    }
+
+    func configure(id: String) async throws -> Input {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let format = try self.configureOnQueue(id: id)
+                    continuation.resume(returning: format)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func configureOnQueue(id: String) throws -> Input {
+        if session.isRunning { session.stopRunning() }
+        bins = []
+        reading = nil
+        correction = 0
+        guard let camera = captureDevice(id: id) else {
+            throw FilmError.message("The selected lens is unavailable.")
+        }
+        let input = try AVCaptureDeviceInput(device: camera)
+        session.beginConfiguration()
+        do {
+            defer { session.commitConfiguration() }
+            session.sessionPreset = .photo
+            for oldInput in session.inputs { session.removeInput(oldInput) }
+            guard session.canAddInput(input) else { throw FilmError.message("Could not open this lens.") }
+            session.addInput(input)
+            if !session.outputs.contains(output) {
+                guard session.canAddOutput(output) else { throw FilmError.message("Photo capture is unavailable.") }
+                session.addOutput(output)
+            }
+            if !session.outputs.contains(meter), session.canAddOutput(meter) {
+                meter.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+                meter.alwaysDiscardsLateVideoFrames = true
+                meter.setSampleBufferDelegate(self, queue: queue)
+                session.addOutput(meter)
+            }
+            if output.isAppleProRAWSupported { output.isAppleProRAWEnabled = camera.position == .back }
+            output.maxPhotoQualityPrioritization = .quality
+            try camera.lockForConfiguration()
+            camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1)
+            camera.unlockForConfiguration()
+            device = camera
+        }
+        session.startRunning()
+        guard session.isRunning else { throw FilmError.message("The capture session did not start.") }
+        return bestFormat().0
+    }
+
+    private func bestFormat() -> (Input, OSType?) {
+        let formats = output.availableRawPhotoPixelFormatTypes
+        if let bayer = formats.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat) { return (.bayer, bayer) }
+        if let pro = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat) { return (.proRAW, pro) }
+        return (.heic, nil)
+    }
+
+    func stop() { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
+
+    func bracketAvailable() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.bestFormat().0 == .bayer
+                                              && self.output.maxBracketedCapturePhotoCount >= 3) }
+        }
+    }
+
+    func setMeterCrop(_ factor: CGFloat) {
+        queue.async { self.meterCrop = max(1, factor) }
+    }
+
+    func setMeter(_ mode: MeteringMode, point: CGPoint, enabled: Bool) {
+        queue.async {
+            if self.mode != mode { self.correction = 0 }
+            self.mode = mode
+            self.spot = point
+            self.meteringEnabled = enabled
+            guard enabled, let device = self.device, device.exposureMode != .locked,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = mode == .spot ? point : CGPoint(x: 0.5, y: 0.5)
+            }
+            self.applyBias(device)
+        }
+    }
+
+    func setExposureLock(_ locked: Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let device = self.device, (try? device.lockForConfiguration()) != nil else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                defer { device.unlockForConfiguration() }
+                let mode: AVCaptureDevice.ExposureMode = locked ? .locked : .continuousAutoExposure
+                if device.isExposureModeSupported(mode) { device.exposureMode = mode }
+                continuation.resume(returning: device.exposureMode == .locked)
+            }
+        }
+    }
+
+    func readHistogram() async -> ([Double], Int?) {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: (self.bins, self.reading)) }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer),
+              CVPixelBufferGetPlaneCount(pixels) >= 2 else { return }
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let address = CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return }
+        let bytes = address.assumingMemoryBound(to: UInt8.self)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        let width = CVPixelBufferGetWidthOfPlane(pixels, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixels, 0)
+        var counts = Array(repeating: 0, count: 24)
+        var weighted: Double = 0, total: Double = 0, highlights: Double = 0
+        let chroma = CVPixelBufferGetBaseAddressOfPlane(pixels, 1)?.assumingMemoryBound(to: UInt8.self)
+        let chromaRow = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
+        let halfX = width / 2, halfY = height / 2
+        let radiusX = max(1, Int(CGFloat(halfX) / meterCrop))
+        let radiusY = max(1, Int(CGFloat(halfY) / meterCrop))
+        for y in stride(from: max(0, halfY - radiusY), to: min(height, halfY + radiusY), by: max(1, radiusY / 16)) {
+            for x in stride(from: max(0, halfX - radiusX), to: min(width, halfX + radiusX), by: max(1, radiusX / 24)) {
+                let code = Int(bytes[y * row + x])
+                counts[code * 24 / 256] += 1
+                let nx = Double(x) / Double(width), ny = Double(y) / Double(height)
+                let center = hypot(nx - 0.5, ny - 0.5) * meterCrop < 1.0 / 6
+                let inSpot = hypot(nx - spot.x, (ny - spot.y) * Double(height) / Double(width)) < 0.06
+                let weight: Double
+                switch mode {
+                case .matrix: weight = center ? 3 : 1
+                case .center: weight = center ? 25 : 1
+                case .spot: weight = inSpot ? 1 : 0
+                }
+                weighted += Double(code) * weight
+                total += weight
+                if code >= 246 {
+                    highlights += weight
+                } else if mode == .matrix, code >= 178, let chroma {
+                    let offset = (y / 2) * chromaRow + (x / 2) * 2
+                    let saturation = max(abs(Int(chroma[offset]) - 128), abs(Int(chroma[offset + 1]) - 128))
+                    if saturation > 52 { highlights += 0.75 * weight }
+                }
+            }
+        }
+        let peak = Double(max(1, counts.max() ?? 1))
+        bins = counts.map { sqrt(Double($0) / peak) }
+        guard total > 0 else { return }
+        let mean = weighted / total
+        reading = Int((mean / 255 * 100).rounded())
+        guard meteringEnabled, pending.isEmpty, let device, device.exposureMode == .continuousAutoExposure,
+              CACurrentMediaTime() - lastMeterUpdate > 0.35 else { return }
+        lastMeterUpdate = CACurrentMediaTime()
+        // Use preview luma as feedback. Matrix mode also reserves headroom
+        // when bright values cover a meaningful part of the image.
+        let target = mode == .matrix && highlights / total > 0.12 ? 102.0 : 116.0
+        let error = log2(target / max(12, mean)) * 0.4
+        let next = min(1.5, max(-1.5, correction + Float(error)))
+        guard abs(next - correction) > 0.045, (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        correction = next
+        applyBias(device)
+    }
+
+    private func applyBias(_ device: AVCaptureDevice) {
+        device.setExposureTargetBias(min(device.maxExposureTargetBias,
+                                         max(device.minExposureTargetBias, userBias + correction)))
+    }
+
+    func exposure(_ bias: Float) {
+        queue.async {
+            self.userBias = bias
+            guard let device = self.device, device.exposureMode != .locked,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            self.applyBias(device)
+        }
+    }
+
+    func manual(iso: Float, shutter: Double, focus: Float, kelvin: Float) {
+        queue.async {
+            guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let format = device.activeFormat
+            if device.isExposureModeSupported(.custom) {
+                let seconds = min(format.maxExposureDuration.seconds, max(format.minExposureDuration.seconds, shutter))
+                device.setExposureModeCustom(duration: CMTime(seconds: seconds, preferredTimescale: 1_000_000),
+                                             iso: min(format.maxISO, max(format.minISO, iso)))
+            }
+            if device.isLockingFocusWithCustomLensPositionSupported {
+                device.setFocusModeLocked(lensPosition: focus)
+            }
+            if device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                let gains = device.deviceWhiteBalanceGains(for: .init(temperature: kelvin, tint: 0))
+                let limit = device.maxWhiteBalanceGain
+                device.setWhiteBalanceModeLocked(with: .init(redGain: min(limit, max(1, gains.redGain)),
+                                                            greenGain: min(limit, max(1, gains.greenGain)),
+                                                            blueGain: min(limit, max(1, gains.blueGain))))
+            }
+        }
+    }
+
+    func automatic() {
+        queue.async {
+            guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+            if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+        }
+    }
+
+    func focus(_ point: CGPoint) {
+        queue.async {
+            guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                device.focusPointOfInterest = point
+                device.focusMode = .autoFocus
+            }
+
+        }
+    }
+
+    func capture(bias: Float, expected: Input, bracket: Float, rotationAngle: CGFloat, cropFactor: CGFloat) async throws -> [Shot] {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard self.session.isRunning, let device = self.device else {
+                    continuation.resume(throwing: FilmError.message("Start the camera before taking a photo."))
+                    return
+                }
+                let (input, pixel) = self.bestFormat()
+                guard input == expected else {
+                    continuation.resume(throwing: FilmError.message("Capture formats changed. Reopen this lens to continue."))
+                    return
+                }
+                let settings: AVCapturePhotoSettings
+                if bracket > 0 {
+                    guard input == .bayer, let pixel, self.output.maxBracketedCapturePhotoCount >= 3 else {
+                        continuation.resume(throwing: FilmError.message("This camera cannot take a three-frame Bayer RAW bracket."))
+                        return
+                    }
+                    let format = device.activeFormat
+                    let seconds = device.exposureDuration.seconds
+                    let exposures = [-bracket, 0, bracket].map { ev in
+                        let factor = exp2(Double(ev))
+                        let duration = min(format.maxExposureDuration.seconds,
+                                           max(format.minExposureDuration.seconds, seconds * factor))
+                        let gain = Float(seconds * factor / duration)
+                        let iso = min(format.maxISO, max(format.minISO, device.iso * gain))
+                        return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                            exposureDuration: CMTime(seconds: duration, preferredTimescale: 1_000_000), iso: iso)
+                    }
+                    let products = exposures.map { $0.exposureDuration.seconds * Double($0.iso) }
+                    guard products[0] < products[1], products[1] < products[2] else {
+                        continuation.resume(throwing: FilmError.message("The camera has reached an exposure limit. Adjust EV or choose a smaller bracket."))
+                        return
+                    }
+                    settings = AVCapturePhotoBracketSettings(rawPixelFormatType: pixel, processedFormat: nil,
+                                                             bracketedSettings: exposures)
+                } else if let pixel {
+                    let jpeg: [String: Any]? = self.output.availablePhotoCodecTypes.contains(.jpeg)
+                        ? [AVVideoCodecKey: AVVideoCodecType.jpeg] : nil
+                    settings = AVCapturePhotoSettings(rawPixelFormatType: pixel, processedFormat: jpeg)
+                } else if self.output.availablePhotoCodecTypes.contains(.hevc) {
+                    settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+                } else {
+                    continuation.resume(throwing: FilmError.message("This lens provides neither RAW nor HEIC capture."))
+                    return
+                }
+                settings.photoQualityPrioritization = input == .heic ? .quality : .speed
+                if input != .heic { settings.isAutoStillImageStabilizationEnabled = false }
+                settings.flashMode = .off
+                if let connection = self.output.connection(with: .video) {
+                    if connection.isVideoRotationAngleSupported(rotationAngle) {
+                        connection.videoRotationAngle = rotationAngle
+                    }
+                    if connection.isVideoMirroringSupported {
+                        connection.automaticallyAdjustsVideoMirroring = false
+                        connection.isVideoMirrored = device.position == .front && input == .heic
+                    }
+                }
+                let gains = device.deviceWhiteBalanceGains
+                var info = CaptureInfo(lens: device.localizedName, iso: Double(device.iso),
+                                       seconds: CMTimeGetSeconds(device.exposureDuration),
+                                       aperture: Double(device.lensAperture), focus: device.lensPosition,
+                                       whiteBalance: [gains.redGain, gains.greenGain, gains.blueGain],
+                                       device: Self.modelIdentifier(), bias: bias)
+                if cropFactor > 1 { info.digitalZoomFactor = Double(cropFactor) }
+                let id = settings.uniqueID
+                let receiver = PhotoReceiver(input: input, info: info, bracket: bracket, metering: self.mode.rawValue) { result in
+                    continuation.resume(with: result)
+                    self.queue.async { self.pending.removeValue(forKey: id) }
+                }
+                self.pending[id] = receiver
+                self.output.capturePhoto(with: settings, delegate: receiver)
+            }
+        }
+    }
+
+    private static func modelIdentifier() -> String {
+        var length = 0
+        sysctlbyname("hw.machine", nil, &length, nil, 0)
+        var result = [CChar](repeating: 0, count: length)
+        guard length > 0, sysctlbyname("hw.machine", &result, &length, nil, 0) == 0 else { return "iPhone" }
+        return String(decoding: result.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+}
+
+private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
+    private let input: Input
+    private var info: CaptureInfo
+    private let completion: @Sendable (Result<[Shot], any Error>) -> Void
+    private let bracket: Float
+    private let groupID = UUID()
+    private var bracketShots: [Int: Shot] = [:]
+    private var original: Data?
+    private var preview: Data?
+    private var processingError: (any Error)?
+
+    init(input: Input, info: CaptureInfo, bracket: Float, metering: String,
+         completion: @escaping @Sendable (Result<[Shot], any Error>) -> Void) {
+        self.input = input
+        self.info = info
+        self.info.meteringMode = metering
+        self.bracket = bracket
+        self.completion = completion
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
+        let data = photo.fileDataRepresentation()
+        if photo.isRawPhoto || input == .heic {
+            processingError = error
+            original = data
+            let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            info.focalLength = exif?[kCGImagePropertyExifFocalLength as String] as? Double
+            info.seconds = exif?[kCGImagePropertyExifExposureTime as String] as? Double ?? info.seconds
+            info.aperture = exif?[kCGImagePropertyExifFNumber as String] as? Double ?? info.aperture
+            info.iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? info.iso
+            info.orientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
+            if bracket > 0, photo.isRawPhoto, let data, error == nil {
+                let slot = photo.sequenceCount
+                var exposure = info
+                exposure.bracketID = groupID
+                exposure.bracketEV = Float(slot - 2) * bracket
+                bracketShots[slot] = Shot(data: data, preview: Self.thumbnail(data, zoom: info.digitalZoomFactor ?? 1), input: input, info: exposure)
+            }
+        }
+        if !photo.isRawPhoto, let data { preview = Self.thumbnail(data, zoom: info.digitalZoomFactor ?? 1) }
+    }
+
+    private static func thumbnail(_ data: Data, zoom: Double) -> Data? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 480
+                  ] as CFDictionary) {
+            if zoom > 1 {
+                let ratio: CGFloat = image.width > image.height ? 1.5 : 2.0 / 3
+                let width = min(CGFloat(image.width), CGFloat(image.height) * ratio) / zoom
+                let height = width / ratio
+                let crop = CGRect(x: (CGFloat(image.width) - width) / 2,
+                                  y: (CGFloat(image.height) - height) / 2, width: width, height: height).integral
+                if let cropped = image.cropping(to: crop) {
+                    return UIImage(cgImage: cropped).jpegData(compressionQuality: 0.82)
+                }
+            }
+            return UIImage(cgImage: image).jpegData(compressionQuality: 0.78)
+        }
+        return nil
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+                     error: (any Error)?) {
+        if bracket > 0, !bracketShots.isEmpty {
+            completion(.success(bracketShots.sorted { $0.key < $1.key }.map(\.value)))
+        } else if bracket == 0, let original {
+            completion(.success([Shot(data: original, preview: preview, input: input, info: info)]))
+        } else {
+            completion(.failure(processingError ?? error ?? FilmError.message("The camera returned no source image.")))
+        }
+    }
+}

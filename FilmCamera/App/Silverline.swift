@@ -1,0 +1,1343 @@
+import AVFoundation
+import AVKit
+import Photos
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+private let ink = Color.black
+private let panel = Color(uiColor: .secondarySystemBackground)
+private let paper = Color.white
+private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
+
+@main struct Silverline: App {
+    @State private var library = Library(directory: Self.libraryDirectory)
+    @State private var camera = Camera()
+    private let stocks = (try? Stock.load()) ?? []
+
+    var body: some Scene {
+        WindowGroup {
+            Workbench(library: library, camera: camera, stocks: stocks)
+                .preferredColorScheme(.dark)
+                .tint(amber)
+                .task { await runFixture() }
+
+        }
+    }
+    private static var libraryDirectory: URL {
+        #if DEBUG
+        if let fixture = ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"],
+           let id = UUID(uuidString: fixture) {
+            return URL.applicationSupportDirectory.appending(path: "Fixture-\(id.uuidString)")
+        }
+        #endif
+        return Library.defaultDirectory()
+    }
+
+    private func runFixture() async {
+        #if DEBUG
+        let arguments = CommandLine.arguments
+        guard arguments.contains("--develop-test-frame"),
+              ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil else { return }
+        guard let stock = stocks.first(where: { arguments.contains($0.id) }) ?? stocks.first else { return }
+        if let existing = library.frames.first {
+            if arguments.contains("--save-test-frame-to-photos"), let finished = existing.finishedID {
+                let url = existing.run(finished, in: library.directory).appending(path: "scan.heic")
+                let result: String
+                do {
+                    try await PhotosExport.save(url)
+                    result = "saved"
+                } catch {
+                    result = error.localizedDescription
+                }
+                try? Data(result.utf8).write(to: library.directory.appending(path: "photos-result.txt"), options: .atomic)
+            } else if arguments.contains("--delete-test-frame") {
+                do { try library.delete(existing.id) }
+                catch { library.notice = error.localizedDescription }
+            } else if existing.state == .developed && arguments.contains("--change-stock") {
+                library.enqueue([existing.id], stock: stock)
+            } else if existing.state == .paused {
+                library.enqueue([existing.id])
+            }
+            return
+        }
+        do {
+            let frame = try library.capture(data: Data("{}".utf8), preview: nil, input: .chart,
+                                            info: CaptureInfo(iso: Double(stock.iso)), stock: stock, seed: 0x817ca21b)
+            var settings = Settings()
+            if arguments.contains("--equivalent") { settings.quality = .equivalent }
+            if arguments.contains("--brighten") { settings.brightnessEV = 1 }
+            library.enqueue([frame.id], settings: settings)
+        } catch { library.notice = error.localizedDescription }
+        #endif
+    }
+
+}
+
+private struct Workbench: View {
+    let library: Library
+    let camera: Camera
+    let stocks: [Stock]
+    @State private var importing = false
+    @State private var showingManual = false
+    @State private var manual = false
+    @State private var iso: Float = 100
+    @State private var shutterPower = 7.0
+    @State private var focus: Float = 0.65
+    @State private var whiteBalance: Float = 3200
+    @State private var table = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if table {
+                    LightTable(library: library, stocks: stocks, addChart: addChart, importDNG: { importing = true })
+                } else {
+                    cameraView
+                }
+                HStack {
+                    tab("Camera", icon: "camera.aperture", selected: !table) { table = false }
+                    tab("Light table", icon: "square.grid.2x2", selected: table) { table = true }
+                }
+                .padding(.vertical, 10)
+                .background(panel)
+            }
+            .foregroundStyle(paper)
+            .background(ink.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: UUID.self) { id in
+                FrameView(library: library, id: id, stocks: stocks)
+            }
+        }
+        .sheet(isPresented: $showingManual) { manualControls }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType("com.adobe.raw-image") ?? .rawImage]) { result in
+            do {
+                guard let stock = stocks.first else { throw FilmError.message("The stock library could not be loaded.") }
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= 250_000_000 else {
+                    throw FilmError.message("Choose a DNG smaller than 250 MB.")
+                }
+                try library.checkStorage(Int64(size) + 80_000_000)
+                var info = try SceneDecoder.importInfo(url: url)
+                info.lens = "Imported DNG"
+                try library.capture(data: Data(contentsOf: url, options: .mappedIfSafe), preview: nil,
+                                    input: .imported, info: info, stock: stock)
+            } catch { library.notice = error.localizedDescription }
+        }
+        .alert("Silverline", isPresented: Binding(get: { library.notice != nil },
+                                                 set: { if !$0 { library.notice = nil } })) {
+            Button("OK") { library.notice = nil }
+        } message: {
+            Text(library.notice ?? "")
+        }
+    }
+
+    private func applyManual() {
+        camera.configureMeter(manual: manual)
+        camera.exposureLocked = false
+        if manual {
+            camera.hardware.manual(iso: iso, shutter: exp2(-shutterPower), focus: focus, kelvin: whiteBalance)
+        } else {
+            camera.hardware.automatic()
+            camera.hardware.exposure(camera.bias)
+        }
+    }
+
+    private var manualControls: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Manual exposure").font(.title.weight(.semibold))
+                Toggle("Manual capture", isOn: $manual)
+                Group {
+                    Text("ISO \(Int(iso))")
+                    Slider(value: $iso, in: 25...1600, step: 25).accessibilityLabel("ISO")
+                    Text("Shutter  \(exp2(-shutterPower).formatted(.number.precision(.fractionLength(4)))) s")
+                    Slider(value: $shutterPower, in: 1...13, step: 1).accessibilityLabel("Shutter speed")
+                    Text("Focus position  \(focus.formatted(.number.precision(.fractionLength(2))))")
+                    Slider(value: $focus, in: 0...1).accessibilityLabel("Focus position")
+                    Text("White balance  \(Int(whiteBalance)) K")
+                    Slider(value: $whiteBalance, in: 2500...8000, step: 100).accessibilityLabel("White balance")
+                }
+                .disabled(!manual)
+                Spacer()
+            }
+            .padding(22)
+        }
+        .foregroundStyle(paper)
+        .background(ink.ignoresSafeArea())
+        .onChange(of: manual) { applyManual() }
+        .onChange(of: iso) { applyManual() }
+        .onChange(of: shutterPower) { applyManual() }
+        .onChange(of: focus) { applyManual() }
+        .onChange(of: whiteBalance) { applyManual() }
+    }
+
+    private func addChart() {
+        do {
+            guard let stock = stocks.first else { throw FilmError.message("The stock library could not be loaded.") }
+            try library.checkStorage(10_000_000)
+            try library.capture(data: Data("{}".utf8), preview: nil, input: .chart,
+                                info: CaptureInfo(iso: Double(stock.iso)), stock: stock)
+        } catch { library.notice = error.localizedDescription }
+    }
+
+    private func tab(_ name: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(name, systemImage: icon)
+                .font(.subheadline.weight(.medium))
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? amber : paper.opacity(0.58))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func takePhoto() {
+        guard camera.canCapture else { return }
+        Task {
+            do {
+                guard camera.canCapture else { return }
+                guard let stock = stocks.first else { throw FilmError.message("The stock library could not be loaded.") }
+                let bracketed = !manual && camera.bracket > 0
+                try library.checkStorage(bracketed ? 240_000_000 : 80_000_000)
+                let photos = try await camera.capture(useBracket: bracketed)
+                for photo in photos {
+                    try library.capture(data: photo.data, preview: photo.preview, input: photo.input,
+                                        info: photo.info, stock: stock)
+                }
+                if bracketed, photos.count != 3 {
+                    library.notice = "Saved \(photos.count) of the 3 bracket frames."
+                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } catch { library.notice = error.localizedDescription }
+        }
+    }
+
+    private func switchLens(to lens: Lens) {
+        Task {
+            await camera.select(lens.id)
+            applyManual()
+        }
+    }
+
+    private func changeZoom(_ value: CGFloat) {
+        Task {
+            let previous = camera.selected
+            await camera.setZoom(value)
+            if camera.selected != previous { applyManual() }
+        }
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 10) {
+            ForEach(camera.isFront ? camera.lenses.filter { $0.front } : camera.rearLenses) { lens in
+                let active = camera.selected == lens.id
+                let value = Double(active ? camera.zoom : lens.opticalZoom)
+                let label = value.formatted(.number.precision(.fractionLength(0...1))) + "×"
+                Button {
+                    changeZoom(lens.opticalZoom)
+                } label: {
+                    Text(label)
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .foregroundStyle(active ? Color.black : paper)
+                        .background(active ? paper : Color.white.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(lens.name) camera")
+                .accessibilityValue(label)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: changeZoom(camera.zoom * 1.2)
+                    case .decrement: changeZoom(camera.zoom / 1.2)
+                    @unknown default: break
+                    }
+                }
+                .disabled(camera.busy)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var alternateCamera: Lens? {
+        let front = camera.lenses.first(where: { $0.id == camera.selected })?.front ?? false
+        return camera.lenses.first { front ? $0.name == "Wide" : $0.front }
+    }
+
+    private var cameraView: some View {
+        GeometryReader { geometry in
+            let landscape = geometry.size.width > geometry.size.height
+            let layout = landscape ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 15))
+            layout {
+                VStack(spacing: 10) {
+                    if !landscape { cameraHeading }
+                    viewfinder(landscape: landscape)
+                }
+                cameraControls
+                    .frame(width: landscape ? min(350, geometry.size.width * 0.48) : nil)
+            }
+        }
+        .padding(.top, 9)
+        .task {
+            await camera.start()
+            if camera.input != nil { applyManual() }
+            while !Task.isCancelled {
+                await camera.refreshHistogram()
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+        }
+        .onDisappear { camera.hardware.stop() }
+    }
+
+    private var cameraHeading: some View {
+        HStack(alignment: .center) {
+            Text("Silverline").font(.headline)
+            Spacer()
+            if let input = camera.input {
+                Text(input.rawValue).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 22)
+    }
+
+    private func viewfinder(landscape: Bool) -> some View {
+        GeometryReader { geometry in
+            let aspect: CGFloat = landscape ? 1.5 : 2 / 3
+            let width = min(geometry.size.width, geometry.size.height * aspect)
+            let height = width / aspect
+            ZStack {
+                Color.black
+                if camera.input != nil {
+                    Finder(hardware: camera.hardware, lensID: camera.selected, captureEnabled: camera.canCapture && !showingManual,
+                           zoom: camera.zoom, cropFactor: camera.cropFactor,
+                           changeZoom: changeZoom, shutter: takePhoto,
+                           meter: { camera.aim($0, manual: manual) },
+                           lockExposure: { if !manual { camera.toggleExposureLock() } })
+                } else {
+                    VStack(spacing: 14) {
+                        Image(systemName: "camera.aperture").font(.system(size: 40, weight: .ultraLight))
+                        Text(camera.status).font(.footnote).multilineTextAlignment(.center)
+                        Button("Add test frame") { addChart(); table = true }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding()
+                }
+            }
+            .frame(width: width, height: height)
+            .clipped()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var cameraControls: some View {
+        VStack(spacing: 12) {
+            if camera.input != nil {
+                zoomControls
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Histogram(values: camera.histogram).frame(width: 86, height: 23)
+                        Text("Histogram").font(.caption2).foregroundStyle(.secondary)
+                        if !manual && camera.metering == .spot, let reading = camera.meterReading {
+                            Text("Spot · \(reading)% luma").font(.caption2.monospacedDigit())
+                        }
+                    }
+                    Spacer()
+                    if camera.exposureLocked {
+                        Image(systemName: "lock.fill").foregroundStyle(amber)
+                    }
+                }
+                .padding(.horizontal, 22)
+                HStack {
+                    Button(manual ? "M" : "Auto") {
+                        showingManual = true
+                    }
+                    .font(.caption)
+                    .accessibilityLabel("Manual camera controls")
+                    Text("EV").font(.caption)
+                    Slider(value: Binding(get: { camera.bias }, set: {
+                        camera.bias = $0
+                        camera.hardware.exposure($0)
+                    }), in: -2...2, step: 1 / 3).accessibilityLabel("Exposure compensation").disabled(manual || camera.exposureLocked)
+                    Text(camera.bias.formatted(.number.precision(.fractionLength(1))))
+                        .font(.caption.monospacedDigit()).frame(width: 38)
+                }
+                .padding(.horizontal, 22)
+                if !manual {
+                    HStack(spacing: 12) {
+                        Menu {
+                            Picker("Metering", selection: Binding(get: { camera.metering }, set: { camera.metering = $0 })) {
+                                ForEach(MeteringMode.allCases) { mode in Label(mode.rawValue, systemImage: mode.icon).tag(mode) }
+                            }
+                        } label: {
+                            Label(camera.metering.rawValue, systemImage: camera.metering.icon)
+                        }
+                        .accessibilityLabel("Metering")
+                        .accessibilityValue(camera.metering.rawValue)
+                        Button {
+                            camera.toggleExposureLock()
+                        } label: {
+                            Image(systemName: camera.exposureLocked ? "lock.fill" : "lock.open")
+                        }
+                        .accessibilityLabel(camera.exposureLocked ? "Unlock exposure" : "Lock exposure")
+                        .foregroundStyle(camera.exposureLocked ? amber : paper)
+                        Spacer(minLength: 0)
+                        if camera.supportsBracket {
+                            Menu {
+                                Picker("Exposure bracketing", selection: Binding(get: { camera.bracket }, set: { camera.bracket = $0 })) {
+                                    Text("Off").tag(Float(0))
+                                    Text("3 frames · ±⅔ EV").tag(Float(2.0 / 3.0))
+                                    Text("3 frames · ±1 EV").tag(Float(1))
+                                    Text("3 frames · ±2 EV").tag(Float(2))
+                                }
+                            } label: {
+                                Label(camera.bracket == 0 ? "Bracket" : "3 × ±\(camera.bracket.formatted(.number.precision(.fractionLength(0...1))))",
+                                      systemImage: "square.stack")
+                            }
+                            .accessibilityLabel("Exposure bracketing")
+                        }
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 22)
+                    .disabled(camera.busy)
+                    .onChange(of: camera.metering) { camera.configureMeter(manual: manual) }
+                }
+            }
+            if let input = camera.input, input != .bayer, !camera.fallbackAllowed {
+                Button("Use \(input.rawValue)") { camera.fallbackAllowed = true }
+                    .buttonStyle(.bordered)
+                Text(camera.status).font(.caption).multilineTextAlignment(.center)
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(camera.input?.rawValue ?? "Camera offline")
+                    TimelineView(.periodic(from: .now, by: 10)) { _ in
+                        let value = try? library.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                        if let bytes = value?.volumeAvailableCapacityForImportantUsage {
+                            Text("≈\(max(0, bytes / 35_000_000)) frames").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: takePhoto) {
+                    ZStack {
+                        Circle().strokeBorder(paper, lineWidth: 2).frame(width: 66, height: 66)
+                        Circle().fill(paper).frame(width: 54, height: 54)
+                        if camera.busy { ProgressView().tint(ink) }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!camera.canCapture)
+                .accessibilityLabel(!manual && camera.bracket > 0 ? "Take three bracketed photos" : "Take photo")
+                Group {
+                    if let lens = alternateCamera {
+                        Button { switchLens(to: lens) } label: {
+                            Image(systemName: "camera.rotate").font(.title2)
+                        }
+                        .accessibilityLabel(lens.front ? "Switch to selfie camera" : "Switch to rear camera")
+                        .disabled(camera.busy)
+                    } else {
+                        Text("\(library.frames.count) saved").font(.caption)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 10)
+        }
+
+    }
+}
+
+private struct ThermalReadout: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            Label(Thermal.label, systemImage: "thermometer.medium")
+                .font(.caption)
+                .foregroundStyle(Thermal.label == "Critical" ? .red : amber)
+                .accessibilityLabel("Thermal state: \(Thermal.label)")
+        }
+    }
+}
+
+private struct Histogram: View {
+    let values: [Double]
+    var body: some View {
+        Canvas { context, size in
+            let step = size.width / Double(max(1, values.count))
+            for (i, value) in values.enumerated() {
+                let height = max(1, value * size.height)
+                context.fill(Path(CGRect(x: Double(i) * step, y: size.height - height,
+                                         width: max(1, step - 1), height: height)), with: .color(amber))
+            }
+        }
+    }
+}
+
+private struct Finder: UIViewRepresentable {
+    let hardware: CameraHardware
+    let lensID: String
+    let captureEnabled: Bool
+    let zoom: CGFloat
+    let cropFactor: CGFloat
+    let changeZoom: (CGFloat) -> Void
+    let shutter: () -> Void
+    let meter: (CGPoint) -> Void
+    let lockExposure: () -> Void
+
+    func makeUIView(context: Context) -> Surface {
+        let surface = Surface()
+        surface.shutter = shutter
+        surface.changeZoom = changeZoom
+        surface.meter = meter
+        surface.lockExposure = lockExposure
+        surface.captureEvent.isEnabled = captureEnabled
+        surface.addInteraction(surface.captureEvent)
+        surface.clipsToBounds = true
+        surface.layer.addSublayer(surface.preview)
+        surface.preview.session = hardware.session
+        surface.preview.videoGravity = .resizeAspectFill
+        surface.addGestureRecognizer(UITapGestureRecognizer(target: surface, action: #selector(Surface.tap(_:))))
+        surface.addGestureRecognizer(UIPinchGestureRecognizer(target: surface, action: #selector(Surface.pinch(_:))))
+        surface.addGestureRecognizer(UILongPressGestureRecognizer(target: surface, action: #selector(Surface.lock(_:))))
+        return surface
+    }
+
+    func updateUIView(_ uiView: Surface, context: Context) {
+        uiView.shutter = shutter
+        uiView.changeZoom = changeZoom
+        uiView.zoom = zoom
+        uiView.cropFactor = cropFactor
+        uiView.meter = meter
+        uiView.lockExposure = lockExposure
+        uiView.captureEvent.isEnabled = captureEnabled
+        uiView.configureRotation(lensID: lensID, hardware: hardware)
+        uiView.setNeedsLayout()
+    }
+
+    final class Surface: UIView {
+        let preview = AVCaptureVideoPreviewLayer()
+        var changeZoom: ((CGFloat) -> Void)?
+        var zoom: CGFloat = 1
+        var cropFactor: CGFloat = 1
+        private var initialZoom: CGFloat = 1
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var previewObservation: NSKeyValueObservation?
+
+        func configureRotation(lensID: String, hardware: CameraHardware) {
+            guard rotation?.device?.uniqueID != lensID,
+                  let device = hardware.captureDevice(id: lensID) else { return }
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
+            rotation = coordinator
+            previewObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.applyPreviewRotation() }
+            }
+            applyPreviewRotation()
+        }
+
+        private func applyPreviewRotation() {
+            guard let rotation, let connection = preview.connection else { return }
+            let angle = rotation.videoRotationAngleForHorizonLevelPreview
+            if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
+                connection.videoRotationAngle = angle
+            }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = rotation.device?.position == .front
+            }
+        }
+        var shutter: (() -> Void)?
+        var meter: ((CGPoint) -> Void)?
+        var lockExposure: (() -> Void)?
+        lazy var captureEvent = AVCaptureEventInteraction { [weak self] event in
+            if event.phase == .ended { self?.shutter?() }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let width = bounds.width * cropFactor
+            let height = bounds.height * cropFactor
+            preview.frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                                   width: width, height: height)
+            CATransaction.commit()
+            applyPreviewRotation()
+        }
+        @objc func tap(_ gesture: UITapGestureRecognizer) {
+            let location = gesture.location(in: self)
+            meter?(preview.captureDevicePointConverted(fromLayerPoint: preview.convert(location, from: layer)))
+            let marker = UIView(frame: CGRect(x: location.x - 19, y: location.y - 19, width: 38, height: 38))
+            marker.layer.borderColor = UIColor.systemYellow.cgColor
+            marker.layer.borderWidth = 1
+            marker.layer.cornerRadius = 3
+            marker.isUserInteractionEnabled = false
+            addSubview(marker)
+            UIView.animate(withDuration: 0.4, delay: 0.55, animations: { marker.alpha = 0 }) { _ in
+                marker.removeFromSuperview()
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
+        @objc func pinch(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .began { initialZoom = zoom }
+            if gesture.state == .changed { changeZoom?(initialZoom * gesture.scale) }
+        }
+
+        @objc func lock(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began else { return }
+            lockExposure?()
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        }
+    }
+}
+
+private struct LightTable: View {
+    let library: Library
+    let stocks: [Stock]
+    let addChart: () -> Void
+    let importDNG: () -> Void
+    @State private var selection: Set<UUID> = []
+    @State private var selecting = false
+    @State private var batchStockID: String?
+    @State private var deletion: [UUID] = []
+    @State private var confirmingDeletion = false
+    @State private var showCombine = false
+    @State private var secondEV: Float = 0
+
+    private var pair: [Frame] {
+        library.frames.filter { selection.contains($0.id) }.sorted { $0.date < $1.date }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Light table").font(.largeTitle.weight(.semibold))
+                Spacer()
+                Menu {
+                    Button("Add test frame", action: addChart)
+                    Button("Import DNG", action: importDNG)
+                    Button(selecting ? "Done selecting" : "Select frames") {
+                        selecting.toggle()
+                        selection.removeAll()
+                        batchStockID = nil
+                    }
+                    Button(library.paused ? "Resume queue" : "Pause queue") { library.toggleQueue() }
+                    if library.active != nil { Button("Cancel current development") { library.cancelActive() } }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.title2)
+                }
+                .accessibilityLabel("Light table actions")
+            }
+            if let progress = library.progress {
+                ProgressBlock(progress: progress)
+            } else {
+                HStack {
+                    Text(library.paused ? "Queue paused" : "\(library.frames.count) frames").font(.caption)
+                    Spacer()
+                    ThermalReadout()
+                }
+            }
+            if library.frames.isEmpty {
+                ContentUnavailableView {
+                    Label("No frames yet", systemImage: "film")
+                } description: {
+                    Text("Take a photo or develop a synthetic exposure target.")
+                } actions: {
+                    Button("Add test frame", action: addChart).buttonStyle(.bordered)
+                }
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
+                        ForEach(library.frames) { frame in
+                            if selecting {
+                                Button {
+                                    if !selection.insert(frame.id).inserted { selection.remove(frame.id) }
+                                } label: {
+                                    tile(frame).overlay(alignment: .topTrailing) {
+                                        Image(systemName: selection.contains(frame.id) ? "checkmark.circle.fill" : "circle")
+                                            .padding(8)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                NavigationLink(value: frame.id) { tile(frame) }.buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Delete frame", systemImage: "trash", role: .destructive) {
+                                            deletion = [frame.id]
+                                            confirmingDeletion = true
+                                        }
+                                        .disabled(library.active == frame.id)
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+            if selecting {
+                Picker("Batch film stock", selection: $batchStockID) {
+                    Text("Keep frame stocks").tag(nil as String?)
+                    ForEach(stocks) { stock in
+                        Text(stock.label).tag(Optional(stock.id))
+                    }
+                }
+                Button("Develop selected (\(selection.count))") {
+                    let stock = stocks.first { $0.id == batchStockID }
+                    library.enqueue(Array(selection), stock: stock)
+                    selection.removeAll()
+                    batchStockID = nil
+                    selecting = false
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selection.isEmpty)
+                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart }) {
+                    Button("Multiple exposure", systemImage: "square.on.square") {
+                        secondEV = 0
+                        showCombine = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Button("Delete selected", systemImage: "trash", role: .destructive) {
+                    deletion = Array(selection)
+                    confirmingDeletion = true
+                }
+                .disabled(selection.isEmpty || library.active.map(selection.contains) == true)
+            }
+        }
+        .padding(18)
+        .sheet(isPresented: $showCombine) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Multiple exposure").font(.system(.title, design: .serif))
+                Text("Two captures expose one virtual negative. Each starts at half strength.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    ForEach(Array(pair.enumerated()), id: \.element.id) { index, frame in
+                        VStack {
+                            FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"), maxPixels: 300)
+                                .frame(height: 112)
+                            Text(index == 0 ? "First exposure" : "Second exposure").font(.caption)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                Text("Second exposure  \(secondEV.formatted(.number.precision(.fractionLength(1)))) EV")
+                    .font(.subheadline.monospacedDigit())
+                Slider(value: $secondEV, in: -2...1, step: 0.25)
+                    .accessibilityLabel("Second exposure adjustment")
+                Button("Create frame") {
+                    do {
+                        guard let stock = stocks.first else { throw FilmError.message("No film stock is available.") }
+                        try library.combine(pair, secondEV: secondEV, stock: stock)
+                        selection.removeAll()
+                        selecting = false
+                        showCombine = false
+                    } catch {
+                        showCombine = false
+                        library.notice = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+            }
+            .padding(24)
+            .foregroundStyle(paper)
+            .background(ink.ignoresSafeArea())
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog(deletion.count == 1 ? "Delete this frame?" : "Delete \(deletion.count) frames?",
+                            isPresented: $confirmingDeletion, titleVisibility: .visible) {
+            Button("Delete from Silverline", role: .destructive) {
+                for id in deletion {
+                    do {
+                        try library.delete(id)
+                        selection.remove(id)
+                    } catch { library.notice = error.localizedDescription }
+                }
+                deletion = []
+            }
+        } message: {
+            Text("This permanently removes the original capture and its developments from Silverline.")
+        }
+    }
+
+    private func tile(_ frame: Frame) -> some View {
+        let preview = frame.finishedID.map { frame.run($0, in: library.directory).appending(path: "scan.heic") }
+            ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
+        return VStack(alignment: .leading, spacing: 5) {
+            FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
+                .frame(height: 108)
+                .frame(maxWidth: .infinity)
+                .background(.black)
+                .clipped()
+            if frame.state != .captured {
+                Text(frame.displayedStock.name).font(.subheadline.weight(.medium))
+            }
+            Text(frame.state.rawValue).foregroundStyle(.secondary)
+            if let ev = frame.capture.bracketEV {
+                Text("Bracket · \(ev.formatted(.number.sign(strategy: .always()).precision(.fractionLength(0...1)))) EV")
+            } else if frame.input != .multiple {
+                Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.lens)").lineLimit(1)
+            }
+            Text(frame.date.formatted(date: .abbreviated, time: .shortened)).lineLimit(1)
+        }
+        .font(.caption2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(panel, in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+private struct ProgressBlock: View {
+    let progress: DevelopmentProgress
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(progress.stage).font(.subheadline)
+                Spacer()
+                ThermalReadout()
+            }
+            ProgressView(value: Double(progress.tiles), total: Double(progress.total))
+            Text("\(progress.tiles)/\(progress.total) tiles  ·  \(Int(progress.elapsed))s elapsed" +
+                 (progress.estimate.map { "  ·  ~\(Int($0))s left" } ?? "") +
+                 (progress.tileHeight > 0 ? "  ·  \(progress.tileHeight) rows/tile" : ""))
+                .font(.caption2)
+        }
+        .padding(12)
+        .background(panel, in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+private struct FrameImage: View {
+    let url: URL
+    let maxPixels: Int
+    var fallback = "film"
+
+    var body: some View {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels
+           ] as CFDictionary) {
+            Image(decorative: image, scale: 1).resizable().scaledToFit()
+        } else {
+            Image(systemName: fallback).font(.title).foregroundStyle(paper.opacity(0.4))
+        }
+    }
+}
+
+private struct PhotoViewer: View {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+    var inspect: ((CGPoint) -> Void)?
+    @State private var inspecting = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if inspect != nil {
+                    Button(inspecting ? "Tap a detail" : "Inspect", systemImage: "magnifyingglass") {
+                        inspecting.toggle()
+                    }
+                    .foregroundStyle(inspecting ? amber : paper)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.font(.headline)
+            }
+            .padding()
+            ZoomablePhoto(url: url, inspect: inspecting ? inspect : nil)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .foregroundStyle(paper)
+    }
+}
+
+private struct ZoomablePhoto: UIViewRepresentable {
+    let url: URL
+    var inspect: ((CGPoint) -> Void)?
+
+    func makeUIView(context: Context) -> ZoomSurface {
+        let view = ZoomSurface()
+        view.load(url)
+        return view
+    }
+
+    func updateUIView(_ view: ZoomSurface, context: Context) {
+        view.inspect = inspect
+    }
+
+    final class ZoomSurface: UIScrollView, UIScrollViewDelegate {
+        private let photo = UIImageView()
+        private var lastSize = CGSize.zero
+        var inspect: ((CGPoint) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            delegate = self
+            minimumZoomScale = 1
+            maximumZoomScale = 8
+            showsVerticalScrollIndicator = false
+            showsHorizontalScrollIndicator = false
+            addSubview(photo)
+            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            addGestureRecognizer(doubleTap)
+            let tap = UITapGestureRecognizer(target: self, action: #selector(inspectPixel(_:)))
+            tap.require(toFail: doubleTap)
+            addGestureRecognizer(tap)
+        }
+
+        required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
+
+        func load(_ url: URL) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 4242
+                  ] as CFDictionary) else { return }
+            photo.image = UIImage(cgImage: image)
+            photo.contentMode = .scaleAspectFit
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let image = photo.image, bounds.size != lastSize,
+                  bounds.width > 0, bounds.height > 0 else { return }
+            lastSize = bounds.size
+            setZoomScale(1, animated: false)
+            let scale = min(bounds.width / image.size.width, bounds.height / image.size.height)
+            photo.frame = CGRect(origin: .zero, size: CGSize(width: image.size.width * scale,
+                                                             height: image.size.height * scale))
+            contentSize = photo.frame.size
+            centerPhoto()
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) { centerPhoto() }
+
+        private func centerPhoto() {
+            photo.center = CGPoint(x: max(bounds.width, contentSize.width) / 2,
+                                   y: max(bounds.height, contentSize.height) / 2)
+        }
+
+        @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
+            if zoomScale > 1.05 { setZoomScale(1, animated: true); return }
+            let point = gesture.location(in: photo)
+            let width = bounds.width / 2.5, height = bounds.height / 2.5
+            zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2,
+                            width: width, height: height), animated: true)
+        }
+
+        @objc private func inspectPixel(_ gesture: UITapGestureRecognizer) {
+            let point = gesture.location(in: photo)
+            guard photo.bounds.contains(point), photo.bounds.width > 0, photo.bounds.height > 0 else { return }
+            inspect?(CGPoint(x: point.x / photo.bounds.width, y: point.y / photo.bounds.height))
+        }
+    }
+}
+
+private struct FrameView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let library: Library
+    let id: UUID
+    let stocks: [Stock]
+    @State private var stockID = ""
+    @State private var settings = Settings()
+    @State private var view = "Positive"
+    @State private var inspect: CGPoint?
+    @State private var zoomImage: URL?
+    @State private var showingZoom = false
+    @State private var microscope = false
+    @State private var confirmingDelete = false
+    @State private var savingPhoto = false
+    @State private var savedRunID: UUID?
+
+    var body: some View {
+        ScrollView {
+            if let frame = library.frames.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        Text(frame.finishedID == nil ? "Frame" : frame.displayedStock.name).font(.title.weight(.semibold))
+                        Spacer()
+                        ThermalReadout()
+                    }
+                    Text(frame.state.rawValue).font(.subheadline).foregroundStyle(.secondary)
+                    if let error = frame.error { Text(error).foregroundStyle(.secondary) }
+                    if let runID = frame.finishedID {
+                        result(frame, run: frame.run(runID, in: library.directory))
+                    } else {
+                        FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"),
+                                   maxPixels: 960, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
+                            .frame(minHeight: 180, maxHeight: 420)
+                            .frame(maxWidth: .infinity)
+                            .background(.black)
+                            .onTapGesture { openPhoto(frame.folder(in: library.directory).appending(path: "preview.jpg")) }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("View captured photo")
+                        developmentAction(frame)
+                    }
+                    if library.active != id && frame.state != .queued {
+                        controls(frame)
+                    }
+                    Text(frame.input.rawValue).font(.callout.monospaced())
+                    Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.seconds.formatted(.number.precision(.fractionLength(4)))) s · ƒ/\(frame.capture.aperture.formatted(.number.precision(.fractionLength(1))))")
+                        .font(.caption)
+                    Text(frame.capture.lens + " · " + frame.date.formatted())
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let runID = frame.runID {
+                        let url = frame.run(runID, in: library.directory).appending(path: "report.json")
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            ShareLink(item: url) { Label("Export development report", systemImage: "doc.text") }
+                        }
+                    }
+                    if frame.input != .chart && frame.input != .multiple {
+                        ShareLink(item: frame.original(in: library.directory)) {
+                            Label("Export original \(frame.input.fileExtension.uppercased())", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button("Delete frame", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                        .disabled(library.active == id || savingPhoto)
+                }
+                .padding(18)
+                .onAppear {
+                    settings = frame.settings
+                    stockID = frame.stock.id
+                }
+            }
+        }
+        .foregroundStyle(paper)
+        .background(ink.ignoresSafeArea())
+        .fullScreenCover(isPresented: $showingZoom) {
+            if let zoomImage {
+                PhotoViewer(url: zoomImage, inspect: zoomImage.lastPathComponent == "scan.heic" ? { point in
+                    inspect = point
+                    showingZoom = false
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        microscope = true
+                    }
+                } : nil)
+            }
+        }
+        .navigationTitle("Frame")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Delete this frame?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete from Silverline", role: .destructive) {
+                do {
+                    try library.delete(id)
+                    dismiss()
+                } catch { library.notice = error.localizedDescription }
+            }
+        } message: {
+            Text("This permanently removes the original capture and its developments from Silverline.")
+        }
+    }
+
+    private func openPhoto(_ url: URL) {
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return }
+        zoomImage = url
+        showingZoom = true
+    }
+
+    private func saveToPhotos(_ url: URL, frame: Frame) {
+        guard !savingPhoto else { return }
+        savingPhoto = true
+        Task {
+            defer { savingPhoto = false }
+            do {
+                let captureDate = Developer.captureDate(for: frame, source: frame.original(in: library.directory))
+                try await PhotosExport.save(url, captureDate: captureDate)
+                savedRunID = frame.finishedID
+            } catch { library.notice = error.localizedDescription }
+        }
+    }
+
+    private func result(_ frame: Frame, run: URL) -> some View {
+        let report = try? JSONDecoder().decode(Report.self, from: Data(contentsOf: run.appending(path: "report.json")))
+        return VStack(alignment: .leading, spacing: 10) {
+            Picker("Frame view", selection: $view) {
+                ForEach(["Positive", "Negative", "Linear", "Compare"], id: \.self) { Text($0) }
+            }
+            .pickerStyle(.segmented)
+            if view == "Compare" {
+                HStack(alignment: .top) {
+                    VStack {
+                        FrameImage(url: run.appending(path: "linear.jpg"), maxPixels: 720)
+                            .onTapGesture { openPhoto(run.appending(path: "linear.jpg")) }
+                        Text("Linear preview")
+                    }
+                    VStack {
+                        FrameImage(url: run.appending(path: "scan.heic"), maxPixels: 720)
+                            .onTapGesture { openPhoto(run.appending(path: "scan.heic")) }
+                        Text("Positive scan")
+                    }
+                }
+                .font(.caption)
+            } else {
+                let name = view == "Negative" ? "negative.jpg" : view == "Linear" ? "linear.jpg" : "scan.heic"
+                FrameImage(url: run.appending(path: name), maxPixels: 1450)
+                    .frame(maxHeight: 420)
+                    .overlay(alignment: .bottomTrailing) {
+                        Button {
+                            openPhoto(run.appending(path: name))
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                                .background(.black.opacity(0.65), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                        .accessibilityLabel("View full-screen photo")
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { openPhoto(run.appending(path: name)) }
+                    .onLongPressGesture {
+                        if view == "Positive" {
+                            inspect = CGPoint(x: 0.5, y: 0.5)
+                            microscope = true
+                        }
+                    }
+                    .accessibilityLabel("Photo. Open to zoom.")
+
+            }
+            developmentAction(frame)
+            Button(savedRunID == frame.finishedID ? "Saved to Photos" : "Save to Photos",
+                   systemImage: savedRunID == frame.finishedID ? "checkmark.circle" : "photo.badge.arrow.down") {
+                saveToPhotos(run.appending(path: "scan.heic"), frame: frame)
+            }
+            .buttonStyle(.bordered)
+            .disabled(savingPhoto || savedRunID == frame.finishedID)
+            HStack {
+                Button {
+                    inspect = CGPoint(x: 0.5, y: 0.5)
+                    microscope = true
+                } label: {
+                    Label("Microscope", systemImage: "magnifyingglass")
+                }
+                Spacer()
+                Menu("Export", systemImage: "square.and.arrow.up") {
+                    ShareLink("HEIC scan", item: run.appending(path: "scan.heic"))
+                    ShareLink("JPEG scan", item: run.appending(path: "scan.jpg"))
+                    ShareLink("TIFF scan", item: run.appending(path: "scan.tiff"))
+                    ShareLink("Negative", item: run.appending(path: "negative.jpg"))
+                    ShareLink("Recipe", item: run.appending(path: "recipe.json"))
+                }
+            }
+            .font(.subheadline)
+            .sheet(isPresented: $microscope) {
+                if let report, let inspect {
+                    Microscope(run: run, report: report, point: inspect)
+                        .presentationDetents([.medium, .large])
+                }
+            }
+        }
+    }
+
+    private func controls(_ frame: Frame) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            DisclosureGroup("Scan adjustments") {
+                if frame.input != .heic && frame.input != .chart {
+                    setting("RAW color", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
+                            set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
+                }
+                Toggle("Balance indoor exposure", isOn: Binding(
+                    get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
+                setting("Brightness", value: Binding(get: { settings.brightnessEV ?? 0 },
+                        set: { settings.brightnessEV = $0 }), range: -2...2, stride: 0.25, unit: "EV")
+                setting("Contrast", value: Binding(get: { settings.scanContrast ?? 0 },
+                        set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
+            }
+            DisclosureGroup("Development settings") {
+                Picker("Quality", selection: $settings.quality) {
+                    ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? .standard },
+                                                       set: { settings.scanSize = $0 })) {
+                    ForEach(ScanSize.allCases.filter(\.supported), id: \.self) { Text($0.name).tag($0) }
+                }
+                setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
+                setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
+                setting("Temperature", value: $settings.temperature, range: 30...45, stride: 1, unit: "°C")
+                setting("Agitation", value: $settings.agitation, range: 0.5...2, stride: 0.1, unit: "×")
+                Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
+            }
+        }
+    }
+
+    @ViewBuilder private func developmentAction(_ frame: Frame) -> some View {
+        if library.active == id {
+            if let progress = library.progress {
+                ProgressBlock(progress: progress)
+            }
+            Button("Cancel development") { library.cancelActive() }.buttonStyle(.bordered)
+        } else if frame.state != .queued {
+            let selected = stocks.first(where: { $0.id == stockID }) ?? frame.stock
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 8))
+            VStack(alignment: .leading, spacing: 8) {
+                layout {
+                    Menu {
+                        ForEach(stocks) { stock in
+                            Button {
+                                stockID = stock.id
+                            } label: {
+                                Text(stock.label)
+                                if stock.id == selected.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                    } label: {
+                        Label(selected.name, systemImage: "film")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Film stock")
+                    .accessibilityValue(selected.name)
+                    Button {
+                        library.enqueue([id], settings: settings, stock: selected)
+                    } label: {
+                        Text(frame.finishedID == nil ? "Develop frame" : "Redevelop")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Text(selected.style)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if frame.state == .paused || (frame.state == .attention && frame.runID != nil) {
+                    Button("Resume \(frame.stock.name)") { library.enqueue([id]) }.buttonStyle(.bordered)
+                }
+                if library.paused {
+                    Button("Resume development queue") { library.toggleQueue() }
+                }
+            }
+        }
+    }
+
+    private func setting(_ name: String, value: Binding<Float>, range: ClosedRange<Float>,
+                         stride: Float, unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text("\(name)  \(value.wrappedValue.formatted(.number.precision(.fractionLength(2)))) \(unit)")
+                .font(.caption.monospacedDigit())
+            Slider(value: value, in: range, step: stride).accessibilityLabel(name)
+        }
+    }
+}
+
+private enum PhotosExport {
+    nonisolated static func save(_ url: URL, captureDate: Date? = nil) async throws {
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            throw FilmError.message("This scan file is unavailable. Redevelop the frame before saving it.")
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw FilmError.message("Allow Silverline to add photos in iPhone Settings.")
+        }
+        // PhotoKit invokes this block on its own queue.
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
+            let request = PHAssetCreationRequest.forAsset()
+            if let captureDate { request.creationDate = captureDate }
+            request.addResource(with: .photo, fileURL: url, options: nil)
+        }
+    }
+}
+
+private struct Microscope: View {
+    let run: URL
+    let report: Report
+    let point: CGPoint
+    @State private var layer = 0
+    @State private var mode = "Dye"
+    @State private var population = "Both"
+    @State private var sites: [CrystalGrid.Site] = []
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Grain microscope").font(.title.weight(.semibold))
+            if !report.stock.silver {
+                Picker("Layer", selection: $layer) {
+                    Text("Red").tag(0)
+                    Text("Green").tag(1)
+                    Text("Blue").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
+            Picker("Structure", selection: $mode) {
+                ForEach(["Crystals", "Latent", "Silver", "Dye", "Density"], id: \.self) { Text($0) }
+            }
+            .pickerStyle(.segmented)
+            if report.engine >= 5 {
+                Picker("Crystal population", selection: $population) {
+                    ForEach(["Both", "Fast", "Slow"], id: \.self) { Text($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            if failed { Text("The emulsion exposure checkpoint is unavailable.").font(.caption) }
+            Canvas { context, size in
+                let color: Color = report.stock.silver ? .white : [.cyan, .pink, .yellow][layer]
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                for site in sites {
+                    if (population == "Fast" && !site.fast) || (population == "Slow" && site.fast) { continue }
+                    if mode == "Latent" && !site.latent { continue }
+                    if ["Silver", "Dye", "Density"].contains(mode) && !site.developed { continue }
+                    let diameter: CGFloat
+                    if report.engine >= 5 {
+                        let pitch = 36_000 / Double(max(1, max(report.width, report.height)))
+                        let isCloud = mode == "Dye" || mode == "Density"
+                        let radius = isCloud ? report.stock.cloudRadiusMicrons
+                            : report.stock.cloudRadiusMicrons / (report.stock.silver ? 1 : 2.8)
+                        diameter = max(0.7, 2 * CGFloat(radius * sqrt(site.area)) / pitch * size.height)
+                    } else {
+                        diameter = CGFloat(sqrt(site.area)) * (mode == "Crystals" ? 1.7 : mode == "Silver" ? 2 : 4.5)
+                    }
+                    let x = (size.width - size.height) / 2 + CGFloat(site.x) * size.height
+                    let y = CGFloat(site.y) * size.height
+                    let dot = CGRect(x: x - diameter / 2, y: y - diameter / 2, width: diameter, height: diameter)
+                    let fill = mode == "Dye" || mode == "Density" ? color : .white
+                    let opacity = mode == "Density" ? 0.18 : mode == "Dye" ? 0.42 : 0.75
+                    context.fill(Path(ellipseIn: dot), with: .color(fill.opacity(opacity)))
+                }
+                var scale = Path()
+                scale.move(to: CGPoint(x: center.x, y: size.height - 8))
+                scale.addLine(to: CGPoint(x: center.x + size.height / 4, y: size.height - 8))
+                context.stroke(scale, with: .color(paper), lineWidth: 2)
+            }
+            .background(.black)
+            let microns = 36_000 / Double(max(1, max(report.width, report.height))) / 4
+            Text("Scale bar  \(microns.formatted(.number.precision(.fractionLength(1)))) µm · \(report.settings.quality.rawValue) · \(sites.count) modeled sites")
+                .font(.caption)
+        }
+        .padding(20)
+        .background(ink.ignoresSafeArea())
+        .foregroundStyle(paper)
+        .task(id: layer) { load() }
+    }
+
+    private func load() {
+        let width = report.width
+        let height = report.height
+        guard width > 0, height > 0 else { failed = true; return }
+        let x = min(width - 1, max(0, Int(point.x * Double(width))))
+        let y = min(height - 1, max(0, Int(point.y * Double(height))))
+        do {
+            let file = try FileHandle(forReadingFrom: run.appending(path: "exposure.bin"))
+            defer { try? file.close() }
+            try file.seek(toOffset: UInt64((y * width + x) * 8 + layer * 2))
+            guard let bytes = try file.read(upToCount: 2), bytes.count == 2 else { failed = true; return }
+            let bits = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+            let grid = CrystalGrid(width: width, height: height, stock: report.stock,
+                                   seed: report.seed, settings: report.settings, revision: report.engine)
+            sites = grid.sites(x: x, y: y, layer: layer, exposure: Float(Float16(bitPattern: bits)))
+            failed = false
+        } catch { failed = true }
+    }
+}

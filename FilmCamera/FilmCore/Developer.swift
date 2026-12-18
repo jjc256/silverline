@@ -1,0 +1,420 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
+
+struct CrystalGrid {
+    let width, height: Int
+    let stock: Stock
+    let seed: UInt32
+    let settings: Settings
+    let revision: Int
+
+    static func hash(_ input: UInt32) -> UInt32 {
+        var value = input
+        value ^= value >> 16
+        value = value &* 0x7feb352d
+        value ^= value >> 15
+        value = value &* 0x846ca68b
+        return value ^ (value >> 16)
+    }
+
+    static func uniform(_ input: UInt32) -> Float { Float(hash(input) >> 8) / 16_777_216 }
+
+    struct Site {
+        let x, y, area: Float
+        let latent, developed, fast: Bool
+    }
+
+    func sites(x: Int, y: Int, layer: Int, exposure: Float) -> [Site] {
+        let layers = stock.silver ? 1 : 3
+        let cells = width * height * layers
+        let cell = (y * width + x) * layers + layer
+        let total = Int(stock.crystals)
+        let count = total / cells + (cell < total % cells ? 1 : 0)
+        let countToDraw = settings.quality == .literal ? count : min(64, count)
+        let key = Self.hash(seed ^ UInt32(cell))
+        let grainSpread = (stock.rendering ?? .standard).grainSpread
+        let rate = 2.3 * settings.time * exp((settings.temperature - 38) * 0.085) * pow(settings.agitation, 0.3)
+        return (0..<countToDraw).map { index in
+            let crystal = key &+ (UInt32(index) &* 0x9e3779b9)
+            let fast = revision >= 5 && Self.uniform(crystal ^ 0xcd51ab17) < EmulsionPopulation.fastFraction
+            let unit = Self.uniform(crystal)
+            let area = revision >= 5 ? EmulsionPopulation.area(unit: unit, spread: grainSpread, fast: fast)
+                : exp2(grainSpread * (unit - 0.5))
+            let p: (latent: Float, activation: Float)
+            if revision >= 5 {
+                p = EmulsionPopulation.probabilities(exposure: exposure, area: area, fog: stock.fog, rate: rate, fast: fast)
+            } else {
+                let lambda = min(30, 5 * exposure * area)
+                p = (stock.fog + (1 - stock.fog) * (1 - (1 + lambda) * exp(-lambda)), 1 - exp(-rate * sqrt(area)))
+            }
+            let latent = Self.uniform(crystal ^ 0xa511e9b3) < p.latent
+            let developed = latent && Self.uniform(crystal ^ 0x63d83595) < p.activation
+            return Site(x: Self.uniform(crystal ^ 0x26af39b1), y: Self.uniform(crystal ^ 0xb61d830e),
+                        area: area, latent: latent, developed: developed, fast: fast)
+        }
+    }
+}
+
+actor Developer {
+    static let revision = 14
+
+    private struct Uniforms {
+        var geometry, flags, population: SIMD4<UInt32>
+        var transport, bath, attenuation, sensitivity, returnGain, spread: SIMD4<Float>
+        var scanFog, scanShadow, scanLowerMid, scanMiddle, scanHighlight, scanWhite: SIMD4<Float>
+        var emulsion, printLevels, printBalance, scanAdjustment: SIMD4<Float>
+        var colorRed, colorGreen, colorBlue, scanChroma: SIMD4<Float>
+        var printSlope0, printSlope1, printSlope2, printSlope3, printSlope4, printSlope5: SIMD4<Float>
+    }
+
+    private let resources: URL?
+
+    init(resources: URL? = nil) { self.resources = resources }
+
+    private var gpu: (any MTLDevice)?
+    private var queue: (any MTLCommandQueue)?
+    private var pipelines: [String: any MTLComputePipelineState] = [:]
+
+    private func initialize() throws -> (any MTLDevice, any MTLCommandQueue) {
+        if let gpu, let queue { return (gpu, queue) }
+        guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue(),
+              let source = resources?.appending(path: "Emulsion.metal.txt")
+                ?? Bundle.main.url(forResource: "Emulsion.metal", withExtension: "txt") else {
+            throw FilmError.message("Metal compute is unavailable on this device.")
+        }
+        let options = MTLCompileOptions()
+        options.mathMode = .safe
+        let library = try device.makeLibrary(source: String(contentsOf: source, encoding: .utf8), options: options)
+        for name in ["spreadAcross", "expose", "develop", "fixAndScan"] {
+            guard let function = library.makeFunction(name: name) else {
+                throw FilmError.message("Missing Metal kernel: \(name).")
+            }
+            pipelines[name] = try device.makeComputePipelineState(function: function)
+        }
+        gpu = device
+        queue = commands
+        return (device, commands)
+    }
+
+    func render(frame: Frame, directory: URL, run: URL, settings: Settings,
+                report: Report, sourceOverride: URL? = nil, progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Report {
+        var report = report
+        let start = Date()
+        let reportURL = run.appending(path: "report.json")
+        let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
+        do {
+            let (device, commands) = try initialize()
+            await progress(.init(stage: "Decoding sensor", tiles: 0, total: 1, tileHeight: 0, elapsed: 0))
+            try Task.checkCancellation()
+            let original = sourceOverride ?? frame.original(in: directory)
+            let size = settings.scanSize ?? .standard
+            guard size.supported else { throw FilmError.message("Choose a smaller scan size for this device.") }
+            let scene = try SceneDecoder.frame(SceneDecoder.image(url: original, input: frame.input, maxLongSide: CGFloat(size.rawValue),
+                                                                 rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),
+                                               maxLongSide: CGFloat(size.rawValue), zoom: frame.capture.digitalZoomFactor ?? 1)
+            let width = Int(scene.extent.width)
+            let height = Int(scene.extent.height)
+            guard width > 1, height > 1 else { throw FilmError.message("The frame is too small.") }
+            report.width = width
+            report.height = height
+            let pixels = width * height
+            report.gpuWorkingBytes = pixels * 56
+            func buffer(_ bytes: Int) throws -> any MTLBuffer {
+                guard let result = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                    throw FilmError.message("There is insufficient memory to develop this frame.")
+                }
+                return result
+            }
+            let input = try buffer(pixels * 8)
+            // The 16-band horizontal pass and four cloud subcells have the
+            // same stride and do not overlap in lifetime.
+            let scratch = try buffer(pixels * 32)
+            let exposed = try buffer(pixels * 8)
+            let negative = try buffer(pixels * 4)
+            let scan = try buffer(pixels * 4)
+            context.render(scene, toBitmap: input.contents(), rowBytes: width * 8,
+                           bounds: scene.extent, format: .RGBAh, colorSpace: SceneDecoder.linear)
+            let samples = input.contents().bindMemory(to: SIMD4<UInt16>.self, capacity: pixels)
+            var outside = 0, nonFinite = 0, bright = 0
+            for index in 0..<pixels {
+                let p = samples[index]
+                let r = Float(Float16(bitPattern: p.x))
+                let g = Float(Float16(bitPattern: p.y))
+                let b = Float(Float16(bitPattern: p.z))
+                if !(r.isFinite && g.isFinite && b.isFinite) {
+                    nonFinite += 1
+                    samples[index] = [0, 0, 0, p.w]
+                } else {
+                    if min(r, g, b) < 0 { outside += 1 }
+                    if max(r, g, b) >= 1 { bright += 1 }
+                }
+            }
+            report.clippingProxyPixels = bright
+            report.outOfGamutPixels = outside
+            report.nonFinitePixels = nonFinite
+            var balance: Float = 0
+            if frame.input != .chart, settings.autoBalance ?? true {
+                var luminance: [Float] = []
+                let strideSize = max(1, min(width, height) / 55)
+                for y in stride(from: height / 8, to: height - height / 8, by: strideSize) {
+                    for x in stride(from: width / 8, to: width - width / 8, by: strideSize) {
+                        let p = samples[y * width + x]
+                        luminance.append(0.2126 * Float(Float16(bitPattern: p.x))
+                                         + 0.7152 * Float(Float16(bitPattern: p.y))
+                                         + 0.0722 * Float(Float16(bitPattern: p.z)))
+                    }
+                }
+                balance = SceneBalance.correction(for: luminance)
+            }
+            report.automaticBalanceEV = balance
+            report.stages["Decoding sensor"] = Date().timeIntervalSince(start)
+            let preview = SceneDecoder.frame(scene, maxLongSide: 960)
+            if let jpeg = context.jpegRepresentation(of: preview, colorSpace: SceneDecoder.display) {
+                try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
+            }
+            let stock = frame.stock
+            func vector(_ values: [Float]) -> SIMD4<Float> { [values[0], values[1], values[2], 0] }
+            // Sensor ISO is recorded in the recipe. Its gain is already reflected in decoded scene values.
+            let scale = exp2(settings.push)
+            let spectrum = SpectralFilm(stock: stock)
+            let calibration = ScanCalibration(stock: stock, spectrum: spectrum)
+            let correction = calibration.colorCorrection
+            let scanChroma = stock.scanChroma ?? []
+            func column(_ value: SIMD3<Float>) -> SIMD4<Float> { [value.x, value.y, value.z, 0] }
+            func table<T>(_ values: [T]) throws -> any MTLBuffer {
+                try values.withUnsafeBytes { bytes in
+                    let storage = try buffer(bytes.count)
+                    guard let address = bytes.baseAddress else { throw FilmError.message("Empty film calibration table.") }
+                    storage.contents().copyMemory(from: address, byteCount: bytes.count)
+                    return storage
+                }
+            }
+            let bandBuffer = try table(spectrum.bands)
+            let coverageBuffer = try table(EmulsionPopulation.expectedCoverage(stock: stock, settings: settings))
+            report.spectralBands = spectrum.bands.count
+            report.emulsionPopulationCount = stock.silver ? 2 : 6
+            let rendering = stock.rendering ?? .standard
+            let reciprocity = stock.reciprocityGains(seconds: frame.capture.seconds)
+            report.reciprocityGains = [reciprocity.x, reciprocity.y, reciprocity.z]
+            let sensitivity = vector(stock.sensitivity) * SIMD4(reciprocity.x, reciprocity.y, reciprocity.z, 0)
+            let cells = UInt64(pixels) * (stock.silver ? 1 : 3)
+            report.crystalEvaluations = settings.quality == .literal ? stock.crystals : min(stock.crystals, cells * 64)
+            var uniforms = Uniforms(
+                geometry: [UInt32(width), UInt32(height), frame.seed, 0],
+                flags: [0, stock.reverse ? 1 : 0, stock.silver ? 1 : 0, settings.quality == .literal ? 1 : 0],
+                population: [UInt32(stock.crystals / cells), UInt32(stock.crystals % cells), 0, 0],
+                transport: [stock.baseMicrons, stock.index, stock.backing, scale],
+                bath: [stock.fog, settings.time, settings.temperature, settings.agitation],
+                attenuation: vector(stock.attenuation), sensitivity: sensitivity,
+                returnGain: vector(stock.returnGain), spread: vector(stock.sigma),
+                scanFog: vector(calibration.fog), scanShadow: vector(calibration.shadow),
+                scanLowerMid: vector(calibration.lowerMid), scanMiddle: vector(calibration.middle),
+                scanHighlight: vector(calibration.highlight), scanWhite: vector(calibration.white),
+                emulsion: [rendering.cloudMix, rendering.dyeCrossover, rendering.grainSpread,
+                           stock.cloudRadiusMicrons * Float(max(width, height)) / 36_000],
+                printLevels: [rendering.printLevels[0], rendering.printLevels[1],
+                              rendering.printLevels[2], rendering.printLevels[3]],
+                printBalance: vector(rendering.printBalance),
+                scanAdjustment: [balance + (settings.brightnessEV ?? 0), settings.scanContrast ?? 0,
+                                 spectrum.dyeDensityPower, rendering.smoothPrintCurve == true ? 1 : 0],
+                colorRed: SIMD4(correction.columns.0.x, correction.columns.0.y, correction.columns.0.z,
+                                rendering.printChroma ?? 1), colorGreen: column(correction.columns.1),
+                colorBlue: column(correction.columns.2),
+                scanChroma: scanChroma.count == 4 ? [scanChroma[0], scanChroma[1], scanChroma[2], scanChroma[3]] : .zero,
+                printSlope0: calibration.printSlopes[0], printSlope1: calibration.printSlopes[1],
+                printSlope2: calibration.printSlopes[2], printSlope3: calibration.printSlopes[3],
+                printSlope4: calibration.printSlopes[4], printSlope5: calibration.printSlopes[5])
+            let dyeURL = run.appending(path: "dye.bin")
+            let exposureURL = run.appending(path: "exposure.bin")
+            let stages: [(kernel: String, title: String, buffers: [any MTLBuffer],
+                          checkpoint: (URL, any MTLBuffer)?)] = [
+                ("spreadAcross", "Spreading 16 wavelength bands", [input, scratch, bandBuffer], nil),
+                ("expose", "Exposing emulsion", [input, scratch, exposed, bandBuffer], (exposureURL, exposed)),
+                ("develop", "Developing fast and slow grains", [exposed, scratch, coverageBuffer], (dyeURL, scratch)),
+                ("fixAndScan", "Diffusing dye and scanning", [scratch, negative, scan, bandBuffer], nil)
+            ]
+            let tileRows = ProcessInfo.processInfo.thermalState == .nominal ? 32 : 12
+            let tilesPerStage = (height + tileRows - 1) / tileRows
+            let total = 1 + stages.count * tilesPerStage
+            var done = 1
+            func restore(_ url: URL, into buffer: any MTLBuffer) -> Bool {
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      data.count == buffer.length else { return false }
+                data.copyBytes(to: buffer.contents().assumingMemoryBound(to: UInt8.self), count: data.count)
+                return true
+            }
+            let hasExposure = restore(exposureURL, into: exposed)
+            let hasDye = hasExposure && restore(dyeURL, into: scratch)
+
+            for (index, stage) in stages.enumerated() {
+                if (index < 2 && hasExposure) || (index == 2 && hasDye) {
+                    done += tilesPerStage
+                    continue
+                }
+                let stageStart = Date()
+                guard let pipeline = pipelines[stage.kernel] else { throw FilmError.message("Kernel unavailable.") }
+                for row in stride(from: 0, to: height, by: tileRows) {
+                    try Task.checkCancellation()
+                    let thermal = ProcessInfo.processInfo.thermalState
+                    if report.thermals.last != Thermal.label { report.thermals.append(Thermal.label) }
+                    if thermal == .critical || (thermal == .serious && !settings.overrideThermal) {
+                        throw DevelopmentPause.hot
+                    }
+                    await progress(.init(stage: stage.title, tiles: done, total: total, tileHeight: tileRows,
+                                         elapsed: Date().timeIntervalSince(start)))
+                    guard let command = commands.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                        throw FilmError.message("Could not start a compute tile.")
+                    }
+                    encoder.setComputePipelineState(pipeline)
+                    for (binding, value) in stage.buffers.enumerated() { encoder.setBuffer(value, offset: 0, index: binding) }
+                    uniforms.flags.x = UInt32(row)
+                    encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: stage.buffers.count)
+                    encoder.dispatchThreads(MTLSize(width: width, height: min(tileRows, height - row), depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth,
+                                                                          height: 1, depth: 1))
+                    encoder.endEncoding()
+                    command.commit()
+                    await command.completed()
+                    if let error = command.error { throw error }
+                    done += 1
+                }
+                if let (checkpoint, output) = stage.checkpoint {
+                    try Data(bytesNoCopy: output.contents(), count: output.length, deallocator: .none)
+                        .write(to: checkpoint, options: .atomic)
+                }
+                report.stages[stage.title] = Date().timeIntervalSince(stageStart)
+                try Self.writeReport(report, to: reportURL)
+            }
+            try Task.checkCancellation()
+            let metadata = Self.exportMetadata(for: frame, source: original)
+            try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata)
+            try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
+            try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata)
+            try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata)
+            try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
+                                      capture: frame.capture, input: frame.input, engine: Self.revision),
+                               to: run.appending(path: "recipe.json"))
+            try Self.writeReport(report, to: reportURL)
+            try? FileManager.default.removeItem(at: dyeURL)
+            return report
+        } catch {
+            report.error = error.localizedDescription
+            try? Self.writeReport(report, to: reportURL)
+            throw error
+        }
+    }
+
+    static func writeReport(_ report: Report, to url: URL) throws {
+        try writeJSON(report, to: url)
+    }
+
+    private static func writeJSON(_ value: some Encodable, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(value).write(to: url, options: .atomic)
+    }
+
+    private static func sourceProperties(_ url: URL) -> [String: Any] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [:] }
+        return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] ?? [:]
+    }
+
+    private static let originalDateKey = kCGImagePropertyExifDateTimeOriginal as String
+    private static let originalOffsetKey = "OffsetTimeOriginal"
+
+    private static func exifDateFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter
+    }
+
+    nonisolated static func captureDate(for frame: Frame, source: URL) -> Date? {
+        let properties = sourceProperties(source)
+        let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        if let original = exif[originalDateKey] as? String {
+            let formatter = exifDateFormatter()
+            if let offset = exif[originalOffsetKey] as? String {
+                formatter.dateFormat += "XXXXX"
+                if let date = formatter.date(from: original + offset) { return date }
+                formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            }
+            if let date = formatter.date(from: original) { return date }
+        }
+        return frame.input == .imported ? nil : frame.date
+    }
+
+    private static func exportMetadata(for frame: Frame, source: URL) -> CFDictionary {
+        var tiff: [String: Any] = [kCGImagePropertyTIFFSoftware as String: "Silverline"]
+        var result: [String: Any] = [
+            kCGImagePropertyOrientation as String: CGImagePropertyOrientation.up.rawValue,
+            kCGImagePropertyTIFFDictionary as String: tiff
+        ]
+        guard frame.input != .chart, frame.input != .multiple else { return result as CFDictionary }
+        let properties = sourceProperties(source)
+        let sourceTIFF = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+        let sourceEXIF = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        for field in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFArtist,
+                      kCGImagePropertyTIFFCopyright] {
+            tiff[field as String] = sourceTIFF[field as String]
+        }
+        let fields = [kCGImagePropertyExifExposureTime, kCGImagePropertyExifFNumber,
+                      kCGImagePropertyExifISOSpeedRatings, kCGImagePropertyExifExposureBiasValue,
+                      kCGImagePropertyExifFocalLength, kCGImagePropertyExifFocalLenIn35mmFilm,
+                      kCGImagePropertyExifLensMake, kCGImagePropertyExifLensModel,
+                      kCGImagePropertyExifLensSpecification, kCGImagePropertyExifDateTimeOriginal,
+                      kCGImagePropertyExifDigitalZoomRatio]
+        var exif: [String: Any] = [:]
+        for field in fields { exif[field as String] = sourceEXIF[field as String] }
+        if exif[originalDateKey] != nil {
+            exif[originalOffsetKey] = sourceEXIF[originalOffsetKey]
+            exif[kCGImagePropertyExifSubsecTimeOriginal as String] = sourceEXIF[kCGImagePropertyExifSubsecTimeOriginal as String]
+        } else if frame.input != .imported {
+            let formatter = exifDateFormatter()
+            exif[originalDateKey] = formatter.string(from: frame.date)
+            formatter.dateFormat = "xxx"
+            exif[originalOffsetKey] = formatter.string(from: frame.date)
+        }
+        if frame.input != .imported {
+            let capture = frame.capture
+            exif[kCGImagePropertyExifExposureTime as String] = exif[kCGImagePropertyExifExposureTime as String] ?? capture.seconds
+            exif[kCGImagePropertyExifFNumber as String] = exif[kCGImagePropertyExifFNumber as String] ?? capture.aperture
+            exif[kCGImagePropertyExifISOSpeedRatings as String] = exif[kCGImagePropertyExifISOSpeedRatings as String] ?? [Int(capture.iso.rounded())]
+            exif[kCGImagePropertyExifFocalLength as String] = exif[kCGImagePropertyExifFocalLength as String] ?? capture.focalLength
+            exif[kCGImagePropertyExifLensModel as String] = exif[kCGImagePropertyExifLensModel as String] ?? capture.lens
+        }
+        if let zoom = frame.capture.digitalZoomFactor {
+            exif[kCGImagePropertyExifDigitalZoomRatio as String] = zoom
+        }
+        result[kCGImagePropertyTIFFDictionary as String] = tiff
+        result[kCGImagePropertyExifDictionary as String] = exif
+        if let gps = properties[kCGImagePropertyGPSDictionary as String] {
+            result[kCGImagePropertyGPSDictionary as String] = gps
+        }
+        return result as CFDictionary
+    }
+
+    private static func encode(_ buffer: any MTLBuffer, width: Int, height: Int, type: UTType, to url: URL, metadata: CFDictionary) throws {
+        let graphics = CGContext(data: buffer.contents(), width: width, height: height, bitsPerComponent: 8,
+                                 bytesPerRow: width * 4, space: SceneDecoder.display,
+                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let encoded = NSMutableData()
+        guard let image = graphics?.makeImage(),
+              let destination = CGImageDestinationCreateWithData(encoded, type.identifier as CFString, 1, nil) else {
+            throw FilmError.message("Could not create a \(type.identifier) export.")
+        }
+        CGImageDestinationAddImage(destination, image, metadata)
+        guard CGImageDestinationFinalize(destination) else { throw FilmError.message("Image export failed.") }
+        try (encoded as Data).write(to: url, options: .atomic)
+    }
+}
+
+enum DevelopmentPause: LocalizedError {
+    case hot
+    var errorDescription: String? { "Development paused because the device is too warm." }
+}

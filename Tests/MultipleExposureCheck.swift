@@ -1,0 +1,57 @@
+import CoreImage
+import Foundation
+
+@main struct MultipleExposureCheck {
+    @MainActor static func main() throws {
+        let resources = URL(fileURLWithPath: CommandLine.arguments[1])
+        let stock = try Stock.load(resources: resources)[0]
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = Library(directory: directory)
+        let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .useSoftwareRenderer: true])
+        let area = CGRect(x: 0, y: 0, width: 96, height: 64)
+
+        func source(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) throws -> Frame {
+            let color = CIColor(red: red, green: green, blue: blue, colorSpace: SceneDecoder.linear)!
+            let image = CIImage(color: color).cropped(to: area)
+            guard let data = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: SceneDecoder.display) else {
+                throw FilmError.message("Could not encode the test exposure.")
+            }
+            return try library.capture(data: data, preview: nil, input: .heic, info: CaptureInfo(), stock: stock)
+        }
+
+        func sample(_ image: CIImage) -> SIMD4<Float> {
+            var pixel = SIMD4<Float>.zero
+            context.render(image, toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: 30, y: 30, width: 1, height: 1),
+                           format: .RGBAf, colorSpace: SceneDecoder.linear)
+            return pixel
+        }
+
+        let target = CIImage(color: CIColor(red: 0, green: 0, blue: 0))
+            .cropped(to: area)
+        let centralPatch = CIImage(color: CIColor(red: 1, green: 0, blue: 0))
+            .cropped(to: CGRect(x: 24, y: 16, width: 48, height: 32))
+        let zoomed = SceneDecoder.frame(centralPatch.composited(over: target), maxLongSide: 96, zoom: 2)
+        precondition(zoomed.extent == CGRect(x: 0, y: 0, width: 48, height: 32))
+        precondition(sample(zoomed).x > 0.99, "Digital zoom must crop the center without resampling.")
+        let legacyInfo = try JSONDecoder().decode(CaptureInfo.self, from: JSONEncoder().encode(CaptureInfo()))
+        precondition(legacyInfo.digitalZoomFactor == nil)
+
+        let first = try source(0.24, 0.08, 0.05)
+        let second = try source(0.07, 0.16, 0.28)
+        let a = try sample(SceneDecoder.image(url: first.original(in: directory), input: .heic))
+        let b = try sample(SceneDecoder.image(url: second.original(in: directory), input: .heic))
+        let composite = try library.combine([first, second], secondEV: 1, stock: stock)
+        try library.delete(first.id)
+        try library.delete(second.id)
+        let decoded = try SceneDecoder.image(url: composite.original(in: directory), input: .multiple)
+        let expected = a * 0.5 + b
+        let actual = sample(decoded)
+        for channel in 0..<3 {
+            precondition(abs(actual[channel] - expected[channel]) < 0.004,
+                         "Expected linear addition at channel \(channel), got \(actual) vs \(expected).")
+        }
+        precondition(FileManager.default.fileExists(atPath: composite.folder(in: directory).appending(path: "preview.jpg").path))
+        print("Passed: linear multiple exposure, adjustable weighting, thumbnail, and source deletion independence.")
+    }
+}

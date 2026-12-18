@@ -1,0 +1,289 @@
+#include <metal_stdlib>
+using namespace metal;
+template <typename T> T square(T value) { return value * value; }
+
+struct Film {
+    uint4 geometry; // width, height, frame seed, reserved
+    uint4 flags;    // tile row, reverse wavelength, silver, literal
+    uint4 population; // crystals per cell, remainder
+    float4 transport; // base microns, n, backing absorption, scene exposure
+    float4 bath;      // fog, time, degrees C, agitation
+    float4 attenuation;
+    float4 sensitivity;
+    float4 returnGain;
+    float4 spread;
+    float4 scanFog;
+    float4 scanShadow;
+    float4 scanLowerMid;
+    float4 scanMiddle;
+    float4 scanHighlight;
+    float4 scanWhite;
+    float4 emulsion; // cloud overlap, dye crossover, log crystal-area spread, radius in pixels
+    float4 printLevels; // shadow, lower mid, middle, highlight
+    float4 printBalance;
+    float4 scanAdjustment; // brightness in EV, contrast, dye density exponent, smooth print
+    float4 colorRed, colorGreen, colorBlue, scanChroma;
+    float4 printSlope0, printSlope1, printSlope2, printSlope3, printSlope4, printSlope5;
+};
+
+struct Band {
+    float4 source;
+    float4 response;
+    float4 optics; // returned fraction, spread, wavelength in nm
+    float4 scanner;
+    float4 dyes; // cyan, magenta, yellow, base transmission
+    float4 taps0, taps4, taps8;
+};
+
+uint mixBits(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+float random01(uint x) { return float(mixBits(x) >> 8) / 16777216.0f; }
+
+uint indexAt(int2 xy, constant Film& f) {
+    int2 edge = int2(f.geometry.xy) - 1;
+    int2 point = clamp(xy, int2(0), edge);
+    return uint(point.y) * f.geometry.x + uint(point.x);
+}
+
+float3 sceneLight(float3 rgb, constant Film& f) {
+    rgb = clamp(rgb, 0.0f, 128.0f);
+    float luminance = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    float ev = f.scanAdjustment.x;
+    return rgb * exp2(ev > 0 ? ev / (1 + 3 * luminance) : ev);
+}
+
+float tapWeight(int tap, Band band) {
+    uint d = uint(abs(tap));
+    if (d < 4) return band.taps0[d];
+    if (d < 8) return band.taps4[d - 4];
+    return band.taps8.x;
+}
+
+kernel void spreadAcross(device const half4* scene [[buffer(0)]], device half* bounced [[buffer(1)]],
+                         constant Band* bands [[buffer(2)]], constant Film& f [[buffer(3)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    xy.y += f.flags.x;
+    uint pixel = indexAt(int2(xy), f);
+    float footprint = 2 * f.transport.x * float(max(f.geometry.x, f.geometry.y)) / 36000;
+    float3 rgb[17];
+    for (int t = -8; t <= 8; ++t) {
+        int offset = int(round(float(t) * max(0.5f, footprint / 4)));
+        rgb[t + 8] = sceneLight(float3(scene[indexAt(int2(xy) + int2(offset, 0), f)].xyz), f);
+    }
+    for (uint band = 0; band < 16; ++band) {
+        float sum = 0;
+        for (int t = -8; t <= 8; ++t) {
+            float weight = tapWeight(t, bands[band]);
+            sum += weight * dot(rgb[t + 8], bands[band].source.xyz);
+        }
+        bounced[pixel * 16 + band] = half(sum);
+    }
+}
+
+kernel void expose(device const half4* scene [[buffer(0)]], device const half* bounced [[buffer(1)]],
+                   device half4* exposure [[buffer(2)]], constant Band* bands [[buffer(3)]],
+                   constant Film& f [[buffer(4)]], uint2 xy [[thread_position_in_grid]]) {
+    xy.y += f.flags.x;
+    uint pixel = indexAt(int2(xy), f);
+    float footprint = 2 * f.transport.x * float(max(f.geometry.x, f.geometry.y)) / 36000;
+    float3 center = sceneLight(float3(scene[pixel].xyz), f);
+    float3 neighbors = 0;
+    for (int axis = 0; axis < 2; ++axis) {
+        int2 delta = axis == 0 ? int2(1, 0) : int2(0, 1);
+        neighbors += sceneLight(float3(scene[indexAt(int2(xy) + delta, f)].xyz), f);
+        neighbors += sceneLight(float3(scene[indexAt(int2(xy) - delta, f)].xyz), f);
+    }
+    float3 photons = 0, returnExposure = 0;
+    for (uint band = 0; band < 16; ++band) {
+        float sum = 0;
+        Band sample = bands[band];
+        for (int t = -8; t <= 8; ++t) {
+            float weight = tapWeight(t, sample);
+            int offset = int(round(float(t) * max(0.5f, footprint / 4)));
+            sum += weight * float(bounced[indexAt(int2(xy) + int2(0, offset), f) * 16 + band]);
+        }
+        float scatter = 0.04f + 0.035f * (720 - sample.optics.z) / 340;
+        float direct = dot(mix(center, neighbors * 0.25f, 4 * scatter), sample.source.xyz);
+        float reflected = sum * sample.optics.x;
+        photons += (direct + reflected) * sample.response.xyz;
+        returnExposure += reflected * sample.response.xyz;
+    }
+    photons *= f.sensitivity.xyz * f.transport.w;
+    if (f.flags.z) photons = dot(photons, float3(0.26f, 0.56f, 0.18f));
+    float returned = dot(returnExposure * f.sensitivity.xyz * f.transport.w, float3(0.26f, 0.56f, 0.18f));
+    exposure[pixel] = half4(half3(min(photons, 1000.0f)), half(min(returned, 1000.0f)));
+}
+
+kernel void develop(device const half4* exposure [[buffer(0)]], device half4* dye [[buffer(1)]],
+                    constant float* coverageTable [[buffer(2)]], constant Film& f [[buffer(3)]],
+                    uint2 xy [[thread_position_in_grid]]) {
+    xy.y += f.flags.x;
+    uint pixel = indexAt(int2(xy), f);
+    uint layers = f.flags.z ? 1 : 3;
+    float3 mass[4] = {0, 0, 0, 0};
+    float rate = 2.3f * f.bath.y * exp((f.bath.z - 38) * 0.085f) * pow(f.bath.w, 0.3f);
+    for (uint layer = 0; layer < layers; ++layer) {
+        uint cell = pixel * layers + layer;
+        uint count = f.population.x + uint(cell < f.population.y);
+        uint samples = f.flags.w ? count : min(count, 64u);
+        uint key = mixBits(f.geometry.z ^ cell);
+        float exposureValue = float(exposure[pixel][layer]);
+        float4 formed = 0, expected = 0;
+        float areaSum = 0;
+        for (uint sample = 0; sample < samples; ++sample) {
+            uint crystal = key + sample * 0x9e3779b9u;
+            bool fast = random01(crystal ^ 0xcd51ab17u) < 0.34f;
+            float area = exp2(f.emulsion.z * (random01(crystal) - 0.5f)) * (fast ? 1.36f : 0.82f);
+            float lambda = min(30.0f, (fast ? 8.25f : 3.35f) * exposureValue * area);
+            float latent = 1 - (1 + lambda) * exp(-lambda);
+            float developable = f.bath.x + (1 - f.bath.x) * latent;
+            float activation = 1 - exp(-rate * sqrt(area));
+            float probability = developable * activation;
+            bool active = random01(crystal ^ 0xa511e9b3u) < developable;
+            bool developed = active && random01(crystal ^ 0x63d83595u) < activation;
+            float2 position = float2(random01(crystal ^ 0x26af39b1u), random01(crystal ^ 0xb61d830eu));
+            // Integrate a compact cloud against the subcell boundaries.
+            // A larger crystal spans more than one subcell more often.
+            float radius = max(0.001f, f.emulsion.w * sqrt(area));
+            float2 split = clamp(0.5f + (position - 0.5f) / (2 * radius), 0.0f, 1.0f);
+            float4 footprint = float4((1 - split.x) * (1 - split.y), split.x * (1 - split.y),
+                                     (1 - split.x) * split.y, split.x * split.y);
+            formed += footprint * (developed ? area : 0);
+            if (!f.flags.w) expected += footprint * (probability * area);
+            areaSum += area;
+        }
+        float4 coverage;
+        if (f.flags.w) {
+            coverage = formed / max(areaSum, 0.001f);
+        } else {
+            // Integrate the mean over both populations independently of the
+            // Monte Carlo draws. Scale only stochastic error, not the mean.
+            float lookup = clamp((log2(max(exposureValue, exp2(-16.0f))) + 16) / 26, 0.0f, 1.0f) * 511;
+            uint lo = uint(lookup);
+            float mean = mix(coverageTable[lo], coverageTable[min(lo + 1, 511u)], fract(lookup));
+            float weight = sqrt(float(samples) / float(max(1u, count)));
+            coverage = max(0.0f, 0.25f * mean + (formed - expected) * weight / max(areaSum, 0.001f));
+        }
+        for (uint corner = 0; corner < 4; ++corner) mass[corner][layer] = coverage[corner];
+    }
+    for (uint corner = 0; corner < 4; ++corner) {
+        float3 coverage = f.flags.z ? mass[corner].xxx : mass[corner];
+        dye[pixel * 4 + corner] = half4(half3(coverage), 1);
+    }
+}
+
+float3 printSegment(float3 value, float3 low, float3 high, float span) {
+    return clamp((value - low) / max(high - low, 0.0001f), 0.0f, 1.0f) * span;
+}
+
+float3 smoothPrint(float3 density, constant Film& f) {
+    float3 knots[] = {f.scanFog.xyz, f.scanShadow.xyz, f.scanLowerMid.xyz,
+                      f.scanMiddle.xyz, f.scanHighlight.xyz, f.scanWhite.xyz};
+    float levels[] = {0.0f, f.printLevels.x, f.printLevels.y, f.printLevels.z, f.printLevels.w, 1.0f};
+    float3 slopes[] = {f.printSlope0.xyz, f.printSlope1.xyz, f.printSlope2.xyz,
+                       f.printSlope3.xyz, f.printSlope4.xyz, f.printSlope5.xyz};
+    float3 result = 0;
+    for (uint i = 0; i < 5; ++i) {
+        float3 width = max(knots[i+1] - knots[i], 0.0001f);
+        float3 t = clamp((density - knots[i]) / width, 0.0f, 1.0f);
+        float3 u = 1 - t;
+        float delta = levels[i+1] - levels[i];
+        result += t*t*(3 - 2*t)*delta + width*t*u*(u*slopes[i] - t*slopes[i+1]);
+    }
+    return result;
+}
+
+kernel void fixAndScan(device const half4* dye [[buffer(0)]], device uchar4* negative [[buffer(1)]],
+                       device uchar4* positive [[buffer(2)]], constant Band* bands [[buffer(3)]],
+                       constant Film& f [[buffer(4)]], uint2 xy [[thread_position_in_grid]]) {
+    xy.y += f.flags.x;
+    uint pixel = indexAt(int2(xy), f);
+    // Gather cloud mass across cell boundaries. Edge corners contribute
+    // in their actual direction. Inhibitor diffuses over a wider footprint.
+    float3 core = 0, transported = 0, inhibitor = 0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            uint other = indexAt(int2(xy) + int2(i, j), f);
+            float3 cellMass = 0;
+            for (uint corner = 0; corner < 4; ++corner) {
+                float3 mass = float3(dye[other * 4 + corner].xyz);
+                cellMass += mass;
+                int xSide = corner & 1 ? 1 : -1;
+                int ySide = corner & 2 ? 1 : -1;
+                if ((i == 0 || i == -xSide) && (j == 0 || j == -ySide)) {
+                    transported += 0.25f * mass;
+                }
+            }
+            if (i == 0 && j == 0) core = cellMass;
+            else inhibitor += cellMass * ((i == 0 || j == 0) ? 0.16666667f : 0.08333333f);
+        }
+    }
+    float3 coverage = clamp(mix(core, transported, f.emulsion.x), 0.0f, 1.0f);
+    float3 cloud = 2.25f * (1 - exp(-1.55f * coverage / (1 + 0.12f * coverage)));
+    float3 nearby = 2.25f * (1 - exp(-1.55f * inhibitor / (1 + 0.12f * inhibitor)));
+    float3 released = 0.03f * nearby + 0.015f * nearby.gbr + 0.005f * nearby.brg;
+    float3 developed = max(0.0f, cloud - released);
+    float3 transmitted, measured;
+    if (f.flags.z) {
+        transmitted = pow(float3(10), -(0.04f + developed));
+        measured = developed;
+    } else {
+        float3 amount = developed * (0.975f - f.emulsion.y) + developed.gbr * f.emulsion.y;
+        if (f.scanAdjustment.z > 0 && f.scanAdjustment.z != 1) {
+            amount = pow(amount, float3(f.scanAdjustment.z));
+        }
+        float3 base = 0;
+        transmitted = 0;
+        for (uint i = 0; i < 16; ++i) {
+            Band band = bands[i];
+            float clear = band.dyes.w;
+            base += clear * band.scanner.xyz;
+            transmitted += clear * pow(10.0f, -dot(amount, band.dyes.xyz)) * band.scanner.xyz;
+        }
+        measured = -log10(max(0.00001f, transmitted / base));
+    }
+    // Map clear-base-corrected scanner density to this stock's print response.
+    float4 levels = f.printLevels;
+    float3 scan = f.scanAdjustment.w > 0 ? smoothPrint(measured, f) : printSegment(measured, f.scanFog.xyz, f.scanShadow.xyz, levels.x)
+                + printSegment(measured, f.scanShadow.xyz, f.scanLowerMid.xyz, levels.y - levels.x)
+                + printSegment(measured, f.scanLowerMid.xyz, f.scanMiddle.xyz, levels.z - levels.y)
+                + printSegment(measured, f.scanMiddle.xyz, f.scanHighlight.xyz, levels.w - levels.z)
+                + printSegment(measured, f.scanHighlight.xyz, f.scanWhite.xyz, 1 - levels.w);
+    if (!f.flags.z) {
+        float3 corrected = f.colorRed.xyz * scan.r + f.colorGreen.xyz * scan.g + f.colorBlue.xyz * scan.b;
+        // Pull out-of-gamut colors toward a neutral of similar brightness.
+        float3 luminance = float3(0.2126f, 0.7152f, 0.0722f);
+        float gray = clamp(dot(corrected, luminance), 0.0f, 1.0f);
+        // Scale print chroma on a constant-luminance ray before gamut mapping.
+        float3 printColor = f.colorRed.w == 1 ? corrected : gray + (corrected - gray) * f.colorRed.w;
+        float high = max(printColor.r, max(printColor.g, printColor.b));
+        float low = min(printColor.r, min(printColor.g, printColor.b));
+        float chroma = min(1.0f, min(gray / max(gray - low, 0.00001f),
+                                    (1 - gray) / max(high - gray, 0.00001f)));
+        scan = clamp(gray + (printColor - gray) * chroma, 0.0f, 1.0f);
+    }
+    // Taper print color near white, preserving neutral specular highlights.
+    scan = clamp(scan * (1 + (f.printBalance.xyz - 1) * (1 - scan)), 0.0f, 1.0f);
+    scan = clamp(scan + f.scanAdjustment.y * (scan - 0.18f) * 4 * scan * (1 - scan), 0.0f, 1.0f);
+    if (any(f.scanChroma != 0.0f)) {
+        // Fit applied in log chromaticity, with the original scan luminance.
+        const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+        float gray = dot(scan, luma);
+        float3 logs = log(max(scan, 0.008f));
+        float2 ratios = logs.rb - logs.g;
+        float3 balanced = float3(exp(dot(f.scanChroma.xy, ratios)), 1, exp(dot(f.scanChroma.zw, ratios)));
+        balanced *= gray / dot(balanced, luma);
+        float peak = max(balanced.r, max(balanced.g, balanced.b));
+        float gamut = min(1.0f, (1 - gray) / max(peak - gray, 0.00001f));
+        scan = clamp(gray + gamut * (balanced - gray), 0.0f, 1.0f);
+    }
+    float3 encoded = select(scan * 12.92f, 1.055f * pow(scan, float3(1.0f / 2.4f)) - 0.055f, scan > 0.0031308f);
+    float3 negEncoded = select(transmitted * 12.92f, 1.055f * pow(transmitted, float3(1.0f / 2.4f)) - 0.055f, transmitted > 0.0031308f);
+    positive[pixel] = uchar4(uchar3(round(encoded * 255)), 255);
+    negative[pixel] = uchar4(uchar3(round(negEncoded * 255)), 255);
+}

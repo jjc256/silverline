@@ -1,0 +1,12 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+public/
+*.xcarchive
+*.ipa
+__pycache__/
+*.pyc
+.venv/
+work/
