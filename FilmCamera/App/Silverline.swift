@@ -59,6 +59,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
                 let result: String
                 do {
                     try await PhotosExport.save(url)
+                    try library.recordPhotosSave(frame: existing.id, run: finished)
                     result = "saved"
                 } catch {
                     result = error.localizedDescription
@@ -927,6 +928,10 @@ private struct LightTable: View {
                 Text(frame.displayedStock.name).font(.subheadline.weight(.medium))
             }
             Text(frame.state.rawValue).foregroundStyle(.secondary)
+            if frame.savedToPhotos {
+                Label("Saved to Photos", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(amber)
+            }
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
             } else if frame.input == .video {
@@ -1112,7 +1117,6 @@ private struct FrameView: View {
     @State private var microscope = false
     @State private var confirmingDelete = false
     @State private var savingPhoto = false
-    @State private var savedRunID: UUID?
 
     var body: some View {
         ScrollView {
@@ -1222,12 +1226,12 @@ private struct FrameView: View {
                 .frame(height: 300)
                 .background(.black)
             developmentAction(frame)
-            Button(savedRunID == frame.finishedID ? "Saved to Photos" : "Save film to Photos",
-                   systemImage: savedRunID == frame.finishedID ? "checkmark.circle" : "photo.badge.arrow.down") {
+            Button(frame.savedToPhotos ? "Already saved to Photos" : "Save film to Photos",
+                   systemImage: frame.savedToPhotos ? "checkmark.circle" : "photo.badge.arrow.down") {
                 saveToPhotos(film, frame: frame, video: true)
             }
             .buttonStyle(.bordered)
-            .disabled(savingPhoto || savedRunID == frame.finishedID)
+            .disabled(savingPhoto || frame.savedToPhotos)
             Menu("Export", systemImage: "square.and.arrow.up") {
                 ShareLink("Developed film (HEVC)", item: film)
                 ShareLink("First frame scan", item: run.appending(path: "scan.heic"))
@@ -1239,7 +1243,7 @@ private struct FrameView: View {
     }
 
     private func saveToPhotos(_ url: URL, frame: Frame, video: Bool = false) {
-        guard !savingPhoto else { return }
+        guard !savingPhoto, !frame.savedToPhotos, let run = frame.finishedID else { return }
         savingPhoto = true
         Task {
             defer { savingPhoto = false }
@@ -1247,7 +1251,8 @@ private struct FrameView: View {
                 let captureDate = frame.input == .video ? frame.date
                     : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
                 try await PhotosExport.save(url, captureDate: captureDate, video: video)
-                savedRunID = frame.finishedID
+                do { try library.recordPhotosSave(frame: frame.id, run: run) }
+                catch { library.notice = "Saved to Photos, but the saved status could not be recorded: \(error.localizedDescription)" }
             } catch { library.notice = error.localizedDescription }
         }
     }
@@ -1302,12 +1307,12 @@ private struct FrameView: View {
 
             }
             developmentAction(frame)
-            Button(savedRunID == frame.finishedID ? "Saved to Photos" : "Save to Photos",
-                   systemImage: savedRunID == frame.finishedID ? "checkmark.circle" : "photo.badge.arrow.down") {
+            Button(frame.savedToPhotos ? "Already saved to Photos" : "Save to Photos",
+                   systemImage: frame.savedToPhotos ? "checkmark.circle" : "photo.badge.arrow.down") {
                 saveToPhotos(run.appending(path: "scan.heic"), frame: frame)
             }
             .buttonStyle(.bordered)
-            .disabled(savingPhoto || savedRunID == frame.finishedID)
+            .disabled(savingPhoto || frame.savedToPhotos)
             HStack {
                 Button {
                     inspect = CGPoint(x: 0.5, y: 0.5)

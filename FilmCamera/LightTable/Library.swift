@@ -20,11 +20,22 @@ struct Frame: Codable, Identifiable, Sendable {
     var state = FrameState.captured
     var runID: UUID?
     var finishedID: UUID?
+    private(set) var savedRunID: UUID?
     private(set) var finishedStock: Stock?
     var settings = Settings()
     var error: String?
 
     var displayedStock: Stock { finishedStock ?? stock }
+    var savedToPhotos: Bool { finishedID != nil && savedRunID == finishedID }
+
+    mutating func recordPhotosSave(_ run: UUID) {
+        guard finishedID == run else { return }
+        savedRunID = run
+    }
+
+    mutating func preservePhotosSave(from current: Frame) {
+        savedRunID = current.savedRunID
+    }
 
     mutating func selectStock(_ next: Stock) {
         // Preserve the label of an older scan while a replacement is queued or developing.
@@ -211,6 +222,14 @@ struct Frame: Codable, Identifiable, Sendable {
         startNext()
     }
 
+    /// Record only a successfully exported development. A concurrent redevelop
+    /// may already have replaced that run while Photos was saving.
+    func recordPhotosSave(frame id: UUID, run: UUID) throws {
+        guard var frame = frames.first(where: { $0.id == id }), frame.finishedID == run else { return }
+        frame.recordPhotosSave(run)
+        try save(frame)
+    }
+
     func delete(_ id: UUID) throws {
         guard let frame = frames.first(where: { $0.id == id }) else { return }
         guard active != id, frame.state != .developing else {
@@ -285,6 +304,10 @@ struct Frame: Codable, Identifiable, Sendable {
             } catch {
                 frame.state = .attention
                 frame.error = error.localizedDescription
+            }
+            if let current = frames.first(where: { $0.id == frame.id }) {
+                // An export can finish while this development is running.
+                frame.preservePhotosSave(from: current)
             }
             do { try save(frame) } catch {
                 notice = error.localizedDescription

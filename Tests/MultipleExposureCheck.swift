@@ -52,6 +52,26 @@ import Foundation
                          "Expected linear addition at channel \(channel), got \(actual) vs \(expected).")
         }
         precondition(FileManager.default.fileExists(atPath: composite.folder(in: directory).appending(path: "preview.jpg").path))
-        print("Passed: linear multiple exposure, adjustable weighting, thumbnail, and source deletion independence.")
+        // Save status is durable and applies to the exported development ID.
+        var developed = composite
+        let firstRun = UUID(), nextRun = UUID()
+        developed.finishDevelopment(firstRun)
+        let manifest = developed.folder(in: directory).appending(path: "frame.json")
+        try JSONEncoder().encode(developed).write(to: manifest, options: .atomic)
+        let reloaded = Library(directory: directory)
+        precondition(reloaded.frames.first?.savedToPhotos == false)
+        try reloaded.recordPhotosSave(frame: composite.id, run: firstRun)
+        let reopened = Library(directory: directory)
+        precondition(reopened.frames.first?.savedToPhotos == true)
+        var replacement = reopened.frames.first!
+        replacement.finishDevelopment(nextRun)
+        precondition(!replacement.savedToPhotos)
+        try JSONEncoder().encode(replacement).write(to: manifest, options: .atomic)
+        let latest = Library(directory: directory)
+        try latest.recordPhotosSave(frame: composite.id, run: firstRun)
+        precondition(latest.frames.first?.savedToPhotos == false)
+        try latest.recordPhotosSave(frame: composite.id, run: nextRun)
+        precondition(Library(directory: directory).frames.first?.savedToPhotos == true)
+        print("Passed: linear multiple exposure, adjustable weighting, thumbnail, source deletion independence, and per-development Photos save status.")
     }
 }
