@@ -44,7 +44,7 @@ INFOPLIST_KEY_NSMotionUsageDescription = "Record camera rotation for optional vi
 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 CURRENT_PROJECT_VERSION = 31;
-MARKETING_VERSION = 0.2.25;
+MARKETING_VERSION = 0.2.26;
  SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; }; };
 		F4A44393B0A9D71501AA8E1E = { isa = XCBuildConfiguration; name = Release; buildSettings = {
 PRODUCT_NAME = Silverline;
@@ -61,7 +61,7 @@ INFOPLIST_KEY_NSMotionUsageDescription = "Record camera rotation for optional vi
 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 CURRENT_PROJECT_VERSION = 31;
-MARKETING_VERSION = 0.2.25;
+MARKETING_VERSION = 0.2.26;
  SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
 		DB50D715B6F73174E8B96DCF = { isa = XCConfigurationList; buildConfigurations = (4A0B97115BC13E6884DE76E6,F4A44393B0A9D71501AA8E1E,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		34A04005BCAF206EEC990BD9 = { isa = PBXNativeTarget; name = Silverline; productName = Silverline;

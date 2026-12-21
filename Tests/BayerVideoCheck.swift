@@ -139,7 +139,10 @@ import simd
         guard let stock = try Stock.load(resources: resources).first else { throw FilmError.message("No stock.") }
         var settings = Settings()
         settings.quality = .equivalent
-        settings.stabilizeVideo = true
+        guard settings.videoStabilizationEnabled else { throw FilmError.message("Video stabilization should default to on.") }
+        settings.stabilizeVideo = false
+        guard !settings.videoStabilizationEnabled else { throw FilmError.message("Video stabilization should honor an explicit opt-out.") }
+        settings.stabilizeVideo = nil
         var info = CaptureInfo(lens: "Synthetic Bayer video")
         info.duration = recipe.duration
         let frame = Frame(id: UUID(), date: Date(), stock: stock, seed: 0x5eed, input: .video, capture: info)

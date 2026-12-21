@@ -595,7 +595,7 @@ extension Developer {
             reader.add(videoOutput)
             let total = max(1, min(maxFrames ?? Int.max, recipe.frames > 0 ? recipe.frames : Int.max))
             var stabilization: VideoStabilization?
-            if settings.stabilizeVideo == true {
+            if settings.videoStabilizationEnabled {
                 await progress(.init(stage: "Analyzing camera motion", tiles: 0, total: total,
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 stabilization = try await VideoStabilization.analyze(movie: original, recipe: recipe,

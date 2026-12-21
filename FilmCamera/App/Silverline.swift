@@ -1406,9 +1406,9 @@ private struct FrameView: View {
                 }
                 if frame.input == .video {
                     Toggle("Stabilize video", isOn: Binding(
-                        get: { settings.stabilizeVideo ?? false }, set: { settings.stabilizeVideo = $0 }))
+                        get: { settings.videoStabilizationEnabled }, set: { settings.stabilizeVideo = $0 }))
                         .font(.subheadline)
-                    if settings.stabilizeVideo == true {
+                    if settings.videoStabilizationEnabled {
                         Text("Smooths camera motion with a small crop.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
