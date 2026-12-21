@@ -36,6 +36,14 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
     private func runFixture() async {
         #if DEBUG
+        if let index = CommandLine.arguments.firstIndex(of: "--resume-video"),
+           CommandLine.arguments.indices.contains(index + 1),
+           let id = UUID(uuidString: CommandLine.arguments[index + 1]),
+           let frame = library.frames.first(where: { $0.id == id && $0.input == .video }),
+           frame.state == .paused || frame.state == .attention {
+            library.enqueue([id])
+            return
+        }
         if CommandLine.arguments.contains("--video-selftest"),
            ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil {
             await VideoSelfTest(library: library, camera: camera, stocks: stocks).run()

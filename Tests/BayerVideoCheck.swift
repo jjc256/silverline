@@ -52,7 +52,7 @@ import Foundation
             }
         }
 
-        // Encode 12 frames.
+        // Encode a clip long enough to exercise sustained audio/video writer backpressure.
         let movie = folder.appending(path: "Original.mov")
         let encoder = try BayerBinningEncoder()
         let writer = try BayerVideoWriter(url: movie, width: size.width, height: size.height, audioSettings: [
@@ -60,7 +60,7 @@ import Foundation
             AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64_000
         ])
         var written = 0
-        while written < 12 {
+        while written < 80 {
             let time = CMTime(value: CMTimeValue(written), timescale: 24)
             let accepted = try raw.withUnsafeBytes { bytes in
                 try writer.appendVideo(at: time) { buffer in

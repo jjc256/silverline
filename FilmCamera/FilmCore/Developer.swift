@@ -574,6 +574,7 @@ extension Developer {
         let start = Date()
         let reportURL = run.appending(path: "report.json")
         let movieURL = run.appending(path: "film.mov")
+        let pictureURL = run.appending(path: "film-picture.mov")
         let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
         var film: FilmMovieWriter?
         do {
@@ -585,7 +586,6 @@ extension Developer {
                 throw FilmError.message("The original video has no picture track.")
             }
             let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
-            let audioFormat = try await audioTrack?.load(.formatDescriptions).first
             let reader = try AVAssetReader(asset: asset)
             let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: VideoLog.pixelFormat
@@ -593,22 +593,17 @@ extension Developer {
             videoOutput.alwaysCopiesSampleData = false
             guard reader.canAdd(videoOutput) else { throw FilmError.message("The original video cannot be read.") }
             reader.add(videoOutput)
-            var audioOutput: AVAssetReaderTrackOutput?
-            if let audioTrack {
-                let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
-                guard reader.canAdd(output) else { throw FilmError.message("The original audio cannot be read.") }
-                reader.add(output)
-                audioOutput = output
-            }
             guard reader.startReading() else {
                 throw reader.error ?? FilmError.message("The original video cannot be read.")
             }
             let total = max(1, min(maxFrames ?? Int.max, recipe.frames > 0 ? recipe.frames : Int.max))
             let tables = FilmTables(stock: frame.stock, settings: settings)
             var balance: Float? = settings.autoBalance == false ? 0 : nil
+            var firstTime: CMTime?
             var lastTime = CMTime.zero
             var frameDuration = CMTime(value: 1, timescale: CMTimeScale(VideoLog.frameRate))
             try? FileManager.default.removeItem(at: movieURL)
+            try? FileManager.default.removeItem(at: pictureURL)
 
             var index = 0
             while index < total, let sample = videoOutput.copyNextSampleBuffer() {
@@ -629,6 +624,7 @@ extension Developer {
                                                   context: context, start: start, progress: { _ in })
                 if balance == nil { balance = report.automaticBalanceEV ?? 0 }
                 if index == 0 {
+                    firstTime = time
                     let metadata = Self.exportMetadata(for: frame, source: original)
                     try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .heic,
                                     to: run.appending(path: "scan.heic"), metadata: metadata)
@@ -639,9 +635,9 @@ extension Developer {
                     if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(scene, maxLongSide: 960) , colorSpace: SceneDecoder.display) {
                         try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
                     }
-                    film = try FilmMovieWriter(url: movieURL, width: developed.width, height: developed.height,
-                                               frameRate: recipe.frameRate, audioFormat: audioFormat,
-                                               audioSource: audioOutput, start: time)
+                    film = try FilmMovieWriter(url: audioTrack == nil ? movieURL : pictureURL,
+                                               width: developed.width, height: developed.height,
+                                               frameRate: recipe.frameRate, start: time)
                 }
                 guard let film else { throw FilmError.message("The developed film could not be written.") }
                 // The scan buffer is not touched again by the actor until the next frame is developed.
@@ -656,11 +652,16 @@ extension Developer {
             if recipe.frames > 0, index != total {
                 throw FilmError.message("The original video ended early (\(index) of \(total) frames).")
             }
-            try await film.finish(at: CMTimeAdd(lastTime, frameDuration))
-            guard reader.status != .failed else {
-                throw reader.error ?? FilmError.message("The original audio stopped decoding.")
-            }
+            let end = CMTimeAdd(lastTime, frameDuration)
+            try await film.finish(at: end)
             reader.cancelReading()
+            if let audioTrack, let firstTime {
+                await progress(.init(stage: "Adding original audio", tiles: index, total: total,
+                                     tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
+                try await Self.muxAudio(audioTrack, from: firstTime, through: end,
+                                        picture: pictureURL, destination: movieURL)
+                try? FileManager.default.removeItem(at: pictureURL)
+            }
             report.stages["Frames developed"] = Double(index)
             report.stages["Total seconds"] = Date().timeIntervalSince(start)
             try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
@@ -670,25 +671,51 @@ extension Developer {
             return report
         } catch {
             film?.cancel()
+            try? FileManager.default.removeItem(at: pictureURL)
+            try? FileManager.default.removeItem(at: movieURL)
             report.error = error.localizedDescription
             try? Self.writeReport(report, to: reportURL)
             throw error
         }
     }
+
+    /// A separate passthrough mux avoids relying on the encoder and audio reader
+    /// to make progress in lockstep. Source timestamps preserve A/V sync.
+    private static func muxAudio(_ audio: AVAssetTrack, from start: CMTime, through end: CMTime,
+                                 picture: URL, destination: URL) async throws {
+        let source = AVURLAsset(url: picture)
+        guard let video = try await source.loadTracks(withMediaType: .video).first else {
+            throw FilmError.message("The developed film has no picture track.")
+        }
+        let composition = AVMutableComposition()
+        guard let pictureTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw FilmError.message("The developed film could not be assembled.")
+        }
+        let videoRange = try await video.load(.timeRange)
+        try pictureTrack.insertTimeRange(videoRange, of: video, at: .zero)
+        let requested = CMTimeRange(start: start, end: end)
+        let audioRange = CMTimeRangeGetIntersection(try await audio.load(.timeRange), otherRange: requested)
+        if audioRange.isValid, !audioRange.isEmpty {
+            guard let soundTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw FilmError.message("The original audio could not be assembled.")
+            }
+            try soundTrack.insertTimeRange(audioRange, of: audio, at: CMTimeSubtract(audioRange.start, start))
+        }
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw FilmError.message("The developed film could not be exported.")
+        }
+        try Task.checkCancellation()
+        try await exporter.export(to: destination, as: .mov)
+        try Task.checkCancellation()
+    }
 }
 
-/// Writes developed frames to HEVC and interleaves the original audio by passthrough.
+/// Writes developed picture frames to HEVC.
 final class FilmMovieWriter: @unchecked Sendable {
     private let writer: AVAssetWriter
     private let video: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
-    private let audio: AVAssetWriterInput?
-    private let audioSource: AVAssetReaderTrackOutput?
-    private var pendingAudio: CMSampleBuffer?
-    private var audioDone: Bool
-
-    init(url: URL, width: Int, height: Int, frameRate: Double, audioFormat: CMFormatDescription?,
-         audioSource: AVAssetReaderTrackOutput?, start: CMTime) throws {
+    init(url: URL, width: Int, height: Int, frameRate: Double, start: CMTime) throws {
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
@@ -708,45 +735,25 @@ final class FilmMovieWriter: @unchecked Sendable {
         ])
         guard writer.canAdd(video) else { throw FilmError.message("The film encoder is unavailable.") }
         writer.add(video)
-        var audio: AVAssetWriterInput?
-        if let audioFormat, audioSource != nil {
-            let passthrough = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormat)
-            passthrough.expectsMediaDataInRealTime = false
-            guard writer.canAdd(passthrough) else { throw FilmError.message("The original audio cannot be exported.") }
-            writer.add(passthrough)
-            audio = passthrough
-        }
-        self.audio = audio
-        self.audioSource = audio == nil ? nil : audioSource
-        audioDone = audio == nil
         guard writer.startWriting() else { throw writer.error ?? FilmError.message("The developed film could not be started.") }
         writer.startSession(atSourceTime: start)
     }
 
-    private func waitUntilReady(_ input: AVAssetWriterInput) async throws {
-        while !input.isReadyForMoreMediaData {
-            if writer.status == .failed { throw writer.error ?? FilmError.message("The developed film could not be written.") }
-            try await Task.sleep(for: .milliseconds(2))
-        }
-    }
-
-    /// Appends original audio that starts before the given time.
-    private func appendAudio(through limit: CMTime) async throws {
-        guard let audio, let audioSource, !audioDone else { return }
-        while true {
-            if pendingAudio == nil { pendingAudio = audioSource.copyNextSampleBuffer() }
-            guard let sample = pendingAudio else { audioDone = true; return }
-            guard CMSampleBufferGetPresentationTimeStamp(sample) < limit else { return }
-            try await waitUntilReady(audio)
-            guard audio.append(sample) else {
-                throw writer.error ?? FilmError.message("A developed audio sample could not be written.")
+    private func waitUntilReady() async throws {
+        let deadline = Date().addingTimeInterval(30)
+        while !video.isReadyForMoreMediaData {
+            guard writer.status == .writing else {
+                throw writer.error ?? FilmError.message("The developed film stopped writing.")
             }
-            pendingAudio = nil
+            guard Date() < deadline else {
+                throw FilmError.message("The video encoder stopped accepting frames.")
+            }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 
     func append(_ scan: any MTLBuffer, width: Int, height: Int, at time: CMTime) async throws {
-        try await waitUntilReady(video)
+        try await waitUntilReady()
         guard let pool = adaptor.pixelBufferPool else { throw FilmError.message("The developed film could not be written.") }
         var target: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess, let target else {
@@ -756,13 +763,10 @@ final class FilmMovieWriter: @unchecked Sendable {
         guard adaptor.append(target, withPresentationTime: time) else {
             throw writer.error ?? FilmError.message("A developed frame could not be written.")
         }
-        try await appendAudio(through: time)
     }
 
     func finish(at end: CMTime) async throws {
-        try await appendAudio(through: end)
         video.markAsFinished()
-        audio?.markAsFinished()
         writer.endSession(atSourceTime: end)
         await writer.finishWriting()
         guard writer.status == .completed else {

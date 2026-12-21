@@ -242,8 +242,8 @@ struct Frame: Codable, Identifiable, Sendable {
         let run = frame.run(runID, in: directory)
         do {
             let minimum = (frame.settings.scanSize ?? ScanSize.defaultSize(for: frame.input)).minimumFreeBytes
-            // The developed HEVC encoder targets 40 Mbps. Reserve room for the clip and working files.
-            let outputBytes = frame.input == .video ? Int64(max(0, frame.capture.duration ?? 0) * 5_000_000) : 0
+            // Reserve room for both the developed picture and its final audio-muxed copy.
+            let outputBytes = frame.input == .video ? Int64(max(0, frame.capture.duration ?? 0) * 10_000_000) : 0
             try checkStorage(minimum + outputBytes)
             try files.createDirectory(at: run, withIntermediateDirectories: true)
             frame.runID = runID
