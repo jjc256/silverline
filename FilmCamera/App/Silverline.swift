@@ -1170,7 +1170,7 @@ private struct FrameView: View {
                 Picker("Quality", selection: $settings.quality) {
                     ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
                 }
-                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? .standard },
+                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize },
                                                        set: { settings.scanSize = $0 })) {
                     ForEach(ScanSize.allCases.filter(\.supported), id: \.self) { Text($0.name).tag($0) }
                 }

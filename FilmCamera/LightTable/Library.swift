@@ -205,7 +205,7 @@ struct Frame: Codable, Identifiable, Sendable {
         let runID = compatibleReport?.id ?? UUID()
         let run = frame.run(runID, in: directory)
         do {
-            try checkStorage((frame.settings.scanSize ?? .standard).minimumFreeBytes)
+            try checkStorage((frame.settings.scanSize ?? ScanSize.defaultSize).minimumFreeBytes)
             try files.createDirectory(at: run, withIntermediateDirectories: true)
             frame.runID = runID
             frame.state = .developing

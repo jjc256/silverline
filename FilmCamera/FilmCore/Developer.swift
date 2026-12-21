@@ -60,7 +60,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 14
+    static let revision = 15
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>
@@ -111,7 +111,7 @@ actor Developer {
             await progress(.init(stage: "Decoding sensor", tiles: 0, total: 1, tileHeight: 0, elapsed: 0))
             try Task.checkCancellation()
             let original = sourceOverride ?? frame.original(in: directory)
-            let size = settings.scanSize ?? .standard
+            let size = settings.scanSize ?? ScanSize.defaultSize
             guard size.supported else { throw FilmError.message("Choose a smaller scan size for this device.") }
             let scene = try SceneDecoder.frame(SceneDecoder.image(url: original, input: frame.input, maxLongSide: CGFloat(size.rawValue),
                                                                  rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),

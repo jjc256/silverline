@@ -76,6 +76,8 @@ enum ScanSize: Int, Codable, CaseIterable, Sendable {
     case fine = 3072
     case large = 4242
 
+    static var defaultSize: ScanSize { large.supported ? .large : .fine }
+
     var name: String {
         switch self {
         case .standard: "Standard · up to 3 MP"
