@@ -1,12 +1,14 @@
 import AVFoundation
 import CoreImage
 import Foundation
+import simd
 
 /// Round-trips synthetic packed 12-bit Bayer frames through the binning encoder,
 /// 10-bit HEVC and the log decoder, then develops a few frames into a film.
 @main struct BayerVideoCheck {
     static func main() async throws {
         setvbuf(stdout, nil, _IONBF, 0)
+        try checkStabilization()
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "bayer-video-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -137,6 +139,7 @@ import Foundation
         guard let stock = try Stock.load(resources: resources).first else { throw FilmError.message("No stock.") }
         var settings = Settings()
         settings.quality = .equivalent
+        settings.stabilizeVideo = true
         var info = CaptureInfo(lens: "Synthetic Bayer video")
         info.duration = recipe.duration
         let frame = Frame(id: UUID(), date: Date(), stock: stock, seed: 0x5eed, input: .video, capture: info)
@@ -192,7 +195,71 @@ import Foundation
             guard error.localizedDescription.contains("ended early") else { throw error }
         }
         try recipe.write(beside: movie)
-        print("Passed Bayer video round trip, highlight clipping, rotation, audio, incomplete-clip rejection and film development.")
+        print("Passed Bayer video round trip, highlight clipping, rotation, stabilization, audio, incomplete-clip rejection and film development.")
+    }
+
+    private static func checkStabilization() throws {
+        let width = 384, height = 216
+        var pixels = [UInt8](repeating: 16, count: width * height)
+        var random: UInt32 = 1
+        func next() -> Int {
+            random = random &* 1664525 &+ 1013904223
+            return Int(random >> 8)
+        }
+        for _ in 0..<280 {
+            let x = next() % (width - 12), y = next() % (height - 12)
+            let size = 2 + next() % 9, value = UInt8(next() % 240 + 15)
+            for row in y..<y+size {
+                for col in x..<x+size { pixels[row * width + col] = value }
+            }
+        }
+        let size = CGSize(width: width, height: height)
+        let image = CIImage(bitmapData: Data(pixels), bytesPerRow: width, size: size,
+                            format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
+        let context = CIContext()
+        let bounds = image.extent
+        guard let reference = context.createCGImage(image, from: bounds) else { throw FilmError.message("Could not create registration fixture.") }
+        for motion in [VideoPose(x: 11, y: -6), VideoPose(x: 7, y: 5, angle: 0.045),
+                       VideoPose(x: -7, y: -5, angle: -0.045)] {
+            let transform = CGAffineTransform(translationX: -bounds.midX, y: -bounds.midY)
+                .concatenating(motion.transform)
+                .concatenating(.init(translationX: bounds.midX, y: bounds.midY))
+            let shifted = image.transformed(by: transform).cropped(to: bounds)
+            guard let current = context.createCGImage(shifted, from: bounds),
+                  let result = VideoStabilization.imageAlignment(current: current, previous: reference),
+                  hypot(result.x - motion.inverse.x, result.y - motion.inverse.y) < 1,
+                  abs(result.angle - motion.inverse.angle) < 0.01 else {
+                throw FilmError.message("Image motion registration failed.")
+            }
+        }
+        let gyro = VideoGyroTrack(horizontalFieldOfView: 70, samples: (0...30).map {
+            .init(time: Double($0) / 100, x: 0.2, y: -0.4, z: 0.5)
+        })
+        guard let rotation = gyro.rotation(from: 0.025, to: 0.175),
+              simd_length(rotation - SIMD3(0.03, -0.06, 0.075)) < 0.0001 else {
+            throw FilmError.message("Gyroscope timestamp integration failed.")
+        }
+        let path = (0..<100).map { i in VideoPose(x: Double(i) * 0.2 + (i % 2 == 0 ? 8 : -8)) }
+        let stabilized = VideoStabilization.smooth(path: path, times: (0..<100).map { Double($0) / 24 },
+                                                  sections: Array(repeating: 0, count: 100), size: size,
+                                                  gyroFrames: 0, imageFrames: 99)
+        let before = path[50].x - path[51].x
+        let after = (path[50].x - stabilized.poses[50].x) - (path[51].x - stabilized.poses[51].x)
+        guard abs(after) < 0.1 * abs(before), stabilized.zoom < 1.22,
+              stabilized.poses.allSatisfy({ $0.requiredZoom(size: size) <= stabilized.zoom }) else {
+            throw FilmError.message("Camera path smoothing or crop coverage failed.")
+        }
+        let opaque = CIImage(color: .white).cropped(to: bounds)
+        let corrected = stabilized.apply(opaque, at: 50)
+        var bitmap = [UInt8](repeating: 0, count: width * height * 4)
+        bitmap.withUnsafeMutableBytes {
+            context.render(corrected, toBitmap: $0.baseAddress!, rowBytes: width * 4,
+                           bounds: bounds, format: .RGBA8, colorSpace: SceneDecoder.display)
+        }
+        guard stride(from: 3, to: bitmap.count, by: 4).allSatisfy({ bitmap[$0] == 255 }) else {
+            throw FilmError.message("Stabilization exposed an empty edge.")
+        }
+        print("stabilization: known image motion recovered, gyro integration verified, shake reduced from", abs(before), "to", abs(after), "pixels")
     }
 
     private static func audioSample(at time: CMTime) throws -> CMSampleBuffer {

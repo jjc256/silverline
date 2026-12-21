@@ -593,10 +593,25 @@ extension Developer {
             videoOutput.alwaysCopiesSampleData = false
             guard reader.canAdd(videoOutput) else { throw FilmError.message("The original video cannot be read.") }
             reader.add(videoOutput)
+            let total = max(1, min(maxFrames ?? Int.max, recipe.frames > 0 ? recipe.frames : Int.max))
+            var stabilization: VideoStabilization?
+            if settings.stabilizeVideo == true {
+                await progress(.init(stage: "Analyzing camera motion", tiles: 0, total: total,
+                                     tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
+                stabilization = try await VideoStabilization.analyze(movie: original, recipe: recipe,
+                    digitalZoom: frame.capture.digitalZoomFactor ?? 1, frameLimit: total) { analyzed in
+                    await progress(.init(stage: "Analyzing camera motion", tiles: analyzed, total: total,
+                                         tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
+                }
+                if let stabilization {
+                    report.stages["Stabilization crop"] = stabilization.zoom
+                    report.stages["Gyroscope motion frames"] = Double(stabilization.gyroFrames)
+                    report.stages["Image registration frames"] = Double(stabilization.imageFrames)
+                }
+            }
             guard reader.startReading() else {
                 throw reader.error ?? FilmError.message("The original video cannot be read.")
             }
-            let total = max(1, min(maxFrames ?? Int.max, recipe.frames > 0 ? recipe.frames : Int.max))
             let tables = FilmTables(stock: frame.stock, settings: settings)
             var balance: Float? = settings.autoBalance == false ? 0 : nil
             var firstTime: CMTime?
@@ -617,6 +632,7 @@ extension Developer {
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 var scene = try LogVideoDecoder.scene(pixels, recipe: recipe, zoom: frame.capture.digitalZoomFactor ?? 1,
                                                       maxLongSide: 1920)
+                if let stabilization { scene = stabilization.apply(scene, at: index) }
                 scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
                 let seed = index == 0 ? frame.seed : CrystalGrid.hash(frame.seed ^ (UInt32(truncatingIfNeeded: index) &* 0x9e37_79b9))
                 let developed = try await develop(scene: scene, frame: frame, seed: seed, settings: settings, tables: tables,

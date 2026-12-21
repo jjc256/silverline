@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import Metal
 import VideoToolbox
+import Vision
 
 /// Scene-referred log encoding used for Silverline's binned Bayer video.
 /// Values are white-balanced camera RGB normalized to the sensor white level,
@@ -57,6 +58,8 @@ struct VideoRecipe: Codable, Sendable {
     var hasAudio = false
     var droppedAudioSamples: Int?
     var interruption: String?
+    /// Timestamped gyroscope readings, relative to the first recorded video frame.
+    var motion: VideoGyroTrack?
     /// Bytes per packed sensor row, recorded for diagnostics.
     var rawRowBytes: Int?
 
@@ -464,8 +467,12 @@ enum LogVideoDecoder {
 
     /// Rotates upright, applies a centered digital crop, and fits the long side.
     static func scene(_ buffer: CVPixelBuffer, recipe: VideoRecipe, zoom: Double, maxLongSide: CGFloat) throws -> CIImage {
-        var image = try linear(buffer, recipe: recipe)
-        let orientation: CGImagePropertyOrientation = switch Int(recipe.rotation.rounded()) % 360 {
+        try uprightCrop(linear(buffer, recipe: recipe), recipe: recipe, zoom: zoom, maxLongSide: maxLongSide)
+    }
+
+    static func uprightCrop(_ source: CIImage, recipe: VideoRecipe, zoom: Double, maxLongSide: CGFloat) -> CIImage {
+        var image = source
+        let orientation: CGImagePropertyOrientation = switch Int((recipe.rotation / 90).rounded()) * 90 % 360 {
         case 90, -270: .right
         case 180, -180: .down
         case 270, -90: .left
@@ -498,5 +505,385 @@ enum LogVideoDecoder {
               let image = try? scene(buffer, recipe: recipe, zoom: zoom, maxLongSide: 480) else { return nil }
         reader.cancelReading()
         return SceneDecoder.thumbnail(image)
+    }
+}
+
+struct VideoGyroSample: Codable, Sendable {
+    let time, x, y, z: Double
+}
+
+struct VideoGyroTrack: Codable, Sendable {
+    let horizontalFieldOfView: Double
+    let samples: [VideoGyroSample]
+
+    /// Trapezoidal integration between adjacent video presentation timestamps.
+    func rotation(from start: Double, to end: Double) -> SIMD3<Double>? {
+        guard end > start, end - start < 0.5, samples.count > 1,
+              start >= samples[0].time - 0.025, end <= samples[samples.count - 1].time + 0.025 else { return nil }
+        var low = 0, high = samples.count
+        while low < high {
+            let middle = (low + high) / 2
+            if samples[middle].time <= start { low = middle + 1 } else { high = middle }
+        }
+        var index = max(0, low - 1)
+        var result = SIMD3<Double>.zero
+        var covered = 0.0
+        while index + 1 < samples.count {
+            let a = samples[index], b = samples[index + 1]
+            if a.time >= end { break }
+            let span = b.time - a.time
+            guard span > 0, span < 0.075 else { return nil }
+            let left = max(start, a.time), right = min(end, b.time)
+            if right > left {
+                let av = SIMD3(a.x, a.y, a.z), bv = SIMD3(b.x, b.y, b.z)
+                let l = av + (bv - av) * ((left - a.time) / span)
+                let r = av + (bv - av) * ((right - a.time) / span)
+                result += (l + r) * (0.5 * (right - left))
+                covered += right - left
+            }
+            index += 1
+        }
+        guard covered >= 0.7 * (end - start), result.x.isFinite, result.y.isFinite, result.z.isFinite else { return nil }
+        return result
+    }
+
+    /// Project small rear-camera rotations into the upright image's pixel axes.
+    func alignment(from start: Double, to end: Double, recipe: VideoRecipe, zoom: Double, size: CGSize) -> VideoPose? {
+        guard horizontalFieldOfView > 10, horizontalFieldOfView < 170,
+              let angular = rotation(from: start, to: end) else { return nil }
+        let angle = (90 - (recipe.rotation / 90).rounded() * 90) * .pi / 180
+        let focal = max(size.width, size.height) * max(1, zoom) / (2 * tan(horizontalFieldOfView * .pi / 360))
+        // Device axes are portrait x-right, y-up, z-toward-viewer.
+        // The alignment reverses the apparent rotation/translation of the scene.
+        let dx = -angular.y * focal, dy = angular.x * focal
+        return .init(x: dx * cos(angle) - dy * sin(angle), y: dx * sin(angle) + dy * cos(angle), angle: angular.z)
+    }
+}
+
+/// A rigid image alignment, measured in pixels about the image center.
+struct VideoPose: Sendable {
+    var x: Double = 0
+    var y: Double = 0
+    var angle: Double = 0
+    static let zero = VideoPose()
+
+    var transform: CGAffineTransform {
+        CGAffineTransform(rotationAngle: angle).concatenating(.init(translationX: x, y: y))
+    }
+
+    func scaled(_ value: Double) -> VideoPose { .init(x: x * value, y: y * value, angle: angle * value) }
+
+    func followed(by other: VideoPose) -> VideoPose {
+        let result = transform.concatenating(other.transform)
+        return .init(x: result.tx, y: result.ty, angle: angle + other.angle)
+    }
+
+    var inverse: VideoPose {
+        let result = transform.inverted()
+        return .init(x: result.tx, y: result.ty, angle: -angle)
+    }
+
+    /// Smallest centered crop that contains only real pixels after alignment.
+    func requiredZoom(size: CGSize) -> Double {
+        let inverse = inverse
+        let w = size.width / 2, h = size.height / 2
+        let c = abs(cos(angle)), s = abs(sin(angle))
+        guard w > abs(inverse.x), h > abs(inverse.y) else { return .infinity }
+        return max(1, (c * w + s * h) / (w - abs(inverse.x)),
+                   (s * w + c * h) / (h - abs(inverse.y)))
+    }
+}
+
+struct VideoStabilization: Sendable {
+    let poses: [VideoPose]
+    let zoom: Double
+    let proxySize: CGSize
+    let gyroFrames: Int
+    let imageFrames: Int
+
+    /// Frames are indexed in presentation order, exactly as in development.
+    func apply(_ image: CIImage, at index: Int) -> CIImage {
+        guard poses.indices.contains(index), zoom > 1 else { return image }
+        let extent = image.extent
+        let pose = poses[index]
+        let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
+            .concatenating(.init(rotationAngle: pose.angle))
+            .concatenating(.init(translationX: pose.x * extent.width / proxySize.width,
+                                 y: pose.y * extent.height / proxySize.height))
+            .concatenating(.init(scaleX: zoom, y: zoom))
+            .concatenating(.init(translationX: extent.midX, y: extent.midY))
+        return image.transformed(by: transform).cropped(to: extent)
+    }
+
+    /// Smooth the camera trajectory symmetrically, preserving a slow deliberate pan.
+    /// Bound the correction, then use one crop for the entire take to prevent zoom pumping.
+    static func smooth(path: [VideoPose], times: [Double], sections: [Int], size: CGSize,
+                       gyroFrames: Int, imageFrames: Int) -> VideoStabilization {
+        let radius = 0.45
+        let maxZoom = 1.20
+        var corrections: [VideoPose] = []
+        var zoom = 1.0
+        var left = 0, right = 0
+        for i in path.indices {
+            while left < i && (sections[left] != sections[i] || times[i] - times[left] > radius) { left += 1 }
+            right = max(i, right)
+            while right + 1 < path.count, sections[right + 1] == sections[i], times[right + 1] - times[i] <= radius { right += 1 }
+            var average = VideoPose.zero
+            var weight = 0.0
+            for j in left...right where sections[j] == sections[i] {
+                let t = (times[j] - times[i]) / 0.16
+                let w = exp(-0.5 * t * t)
+                average.x += path[j].x * w
+                average.y += path[j].y * w
+                average.angle += path[j].angle * w
+                weight += w
+            }
+            average = average.scaled(1 / max(weight, 0.001))
+            var correction = path[i].followed(by: average.inverse)
+            if correction.requiredZoom(size: size) > maxZoom {
+                var low = 0.0, high = 1.0
+                for _ in 0..<16 {
+                    let middle = (low + high) / 2
+                    if correction.scaled(middle).requiredZoom(size: size) <= maxZoom { low = middle }
+                    else { high = middle }
+                }
+                correction = correction.scaled(low)
+            }
+            zoom = max(zoom, correction.requiredZoom(size: size))
+            corrections.append(correction)
+        }
+        // A subpixel margin covers interpolation at transformed edges.
+        if zoom > 1 { zoom *= 1 + 2 / min(size.width, size.height) }
+        return .init(poses: corrections, zoom: zoom, proxySize: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
+    }
+
+    /// Decode only small log-luma proxies in a separate prepass. Avoid allocating
+    /// the full RGB scene or developing any emulsion layers during analysis.
+    static func analyze(movie: URL, recipe: VideoRecipe, digitalZoom: Double, frameLimit: Int,
+                        progress: @Sendable (Int) async -> Void) async throws -> VideoStabilization? {
+        let asset = AVURLAsset(url: movie)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: VideoLog.pixelFormat])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? FilmError.message("Unable to analyze video motion.") }
+        defer { reader.cancelReading() }
+        let context = CIContext(options: [.cacheIntermediates: false])
+        var previous: CGImage?
+        var path: [VideoPose] = [], times: [Double] = [], sections: [Int] = []
+        var section = 0, gyroFrames = 0, imageFrames = 0
+        var size = CGSize.zero
+        var start: Double?
+        while path.count < frameLimit, let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let timestamp = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if start == nil { start = timestamp }
+            let time = timestamp - (start ?? timestamp)
+            guard let image = try autoreleasepool(invoking: { try proxy(pixels, recipe: recipe, zoom: digitalZoom, context: context) }) else {
+                throw FilmError.message("Could not analyze a video frame.")
+            }
+            size = .init(width: image.width, height: image.height)
+            if let previous, let previousTime = times.last, let previousPose = path.last {
+                let gyro = recipe.motion?.alignment(from: previousTime, to: time, recipe: recipe, zoom: digitalZoom, size: size)
+                let visual = autoreleasepool { imageAlignment(current: image, previous: previous, prior: gyro) }
+                let alignment: VideoPose?
+                if let gyro, let visual {
+                    // Image translation includes parallax that angular motion cannot see.
+                    // Gyro roll and image roll complement one another on low-detail frames.
+                    let close = hypot(gyro.x - visual.x, gyro.y - visual.y) < Double(min(size.width, size.height)) * 0.10
+                    let gyroWeight = close ? 0.25 : 0.0
+                    alignment = .init(x: visual.x * (1 - gyroWeight) + gyro.x * gyroWeight,
+                                      y: visual.y * (1 - gyroWeight) + gyro.y * gyroWeight,
+                                      angle: visual.angle * 0.35 + gyro.angle * 0.65)
+                    gyroFrames += 1
+                    imageFrames += 1
+                } else if let gyro {
+                    alignment = gyro
+                    gyroFrames += 1
+                } else if let visual {
+                    alignment = visual
+                    imageFrames += 1
+                } else { alignment = nil }
+                if let alignment, hypot(alignment.x, alignment.y) < max(size.width, size.height) * 0.25,
+                   abs(alignment.angle) < 0.35 {
+                    path.append(alignment.followed(by: previousPose))
+                } else {
+                    // Shot cuts and untrackable motion start a new independent path.
+                    section += 1
+                    path.append(.zero)
+                }
+            } else { path.append(.zero) }
+            times.append(time)
+            sections.append(section)
+            previous = image
+            if path.count % 8 == 0 { await progress(path.count) }
+        }
+        if reader.status == .failed { throw reader.error ?? FilmError.message("Video motion analysis stopped early.") }
+        guard path.count > 1, size.width > 0, size.height > 0 else { return nil }
+        return smooth(path: path, times: times, sections: sections, size: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
+    }
+
+    private static func proxy(_ buffer: CVPixelBuffer, recipe: VideoRecipe, zoom: Double, context: CIContext) throws -> CGImage? {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let factor = min(1, 480 / Double(max(w, h)))
+        let width = max(2, Int(Double(w) * factor)), height = max(2, Int(Double(h) * factor))
+        var data = Data(count: width * height)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            let dest = bytes.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                let src = (base + (y * h / height) * stride).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<width { dest[y * width + x] = UInt8(src[x * w / width] >> 8) }
+            }
+        }
+        let gray = CIImage(bitmapData: data, bytesPerRow: width, size: .init(width: width, height: height),
+                           format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
+        let upright = LogVideoDecoder.uprightCrop(gray, recipe: recipe, zoom: zoom, maxLongSide: 384)
+        return context.createCGImage(upright, from: upright.extent)
+    }
+
+    /// Match textured patches across the image, then robustly fit a rigid
+    /// alignment. Consensus rejects independently moving foreground regions.
+    static func imageAlignment(current: CGImage, previous: CGImage, prior: VideoPose? = nil) -> VideoPose? {
+        let w = current.width, h = current.height
+        guard w == previous.width, h == previous.height, w >= 64, h >= 64 else { return nil }
+        func samples(_ image: CGImage) -> [UInt8]? {
+            var pixels = [UInt8](repeating: 0, count: w * h)
+            let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
+                guard let context = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                              bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                              bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return rendered ? pixels : nil
+        }
+        guard let floating = samples(current), let reference = samples(previous) else { return nil }
+        let center = SIMD2(Double(w - 1) / 2, Double(h - 1) / 2)
+        // A quick global translation seeds patch search when the camera pans.
+        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: current)
+        let handler = VNImageRequestHandler(cgImage: previous)
+        let estimate: VideoPose
+        if let prior { estimate = prior }
+        else if (try? handler.perform([request])) != nil, let t = request.results?.first?.alignmentTransform,
+                hypot(t.tx, t.ty) < Double(max(w, h)) * 0.22 {
+            estimate = .init(x: t.tx, y: t.ty)
+        } else { estimate = .zero }
+
+        var pairs: [(source: SIMD2<Double>, destination: SIMD2<Double>)] = []
+        let gridX = 7, gridY = 5, patch = 5, search = 20
+        // Choose a well-textured corner from each cell rather than clustering
+        // all matches on one subject.
+        for gy in 0..<gridY {
+            for gx in 0..<gridX {
+                let x0 = max(8, gx * w / gridX), x1 = min(w - 8, (gx + 1) * w / gridX)
+                let y0 = max(8, gy * h / gridY), y1 = min(h - 8, (gy + 1) * h / gridY)
+                guard x1 > x0, y1 > y0 else { continue }
+                var bestTexture = 0.0, fx = x0, fy = y0
+                for y in stride(from: y0, to: y1, by: 4) {
+                    for x in stride(from: x0, to: x1, by: 4) {
+                        var xx = 0.0, yy = 0.0, xy = 0.0
+                        for v in [-3, 0, 3] {
+                            for u in [-3, 0, 3] {
+                                let i = (y + v) * w + x + u
+                                let dx = Double(Int(floating[i + 1]) - Int(floating[i - 1]))
+                                let dy = Double(Int(floating[i + w]) - Int(floating[i - w]))
+                                xx += dx * dx; yy += dy * dy; xy += dx * dy
+                            }
+                        }
+                        let texture = min(xx, yy) - abs(xy)
+                        if texture > bestTexture { bestTexture = texture; fx = x; fy = y }
+                    }
+                }
+                guard bestTexture > 100 else { continue }
+                let source = SIMD2(Double(fx), Double(h - 1 - fy)) - center
+                let prediction = CGPoint(x: source.x, y: source.y).applying(estimate.transform)
+                let px = Int((prediction.x + center.x).rounded())
+                let py = h - 1 - Int((prediction.y + center.y).rounded())
+                let minX = max(patch, px - search), maxX = min(w - patch - 1, px + search)
+                let minY = max(patch, py - search), maxY = min(h - patch - 1, py + search)
+                guard minX <= maxX, minY <= maxY else { continue }
+                // Compare an 11×11 patch sampled at every second pixel first; then
+                // refine the best candidate at full pixel resolution.
+                func cost(_ x: Int, _ y: Int, step: Int) -> Int {
+                    var total = 0
+                    for v in stride(from: -patch, through: patch, by: step) {
+                        for u in stride(from: -patch, through: patch, by: step) {
+                            total += abs(Int(floating[(fy + v) * w + fx + u]) - Int(reference[(y + v) * w + x + u]))
+                        }
+                    }
+                    return total
+                }
+                var best = Int.max, bx = minX, by = minY
+                for y in minY...maxY {
+                    for x in minX...maxX {
+                        let value = cost(x, y, step: 2)
+                        if value < best { best = value; bx = x; by = y }
+                    }
+                }
+                guard best < 36 * 30 else { continue }
+                var alternative = Int.max
+                for y in stride(from: minY, through: maxY, by: 2) {
+                    for x in stride(from: minX, through: maxX, by: 2) where abs(x - bx) > 3 || abs(y - by) > 3 {
+                        alternative = min(alternative, cost(x, y, step: 2))
+                    }
+                }
+                guard Double(best) < Double(alternative) * 0.82 else { continue }
+                var refined = Int.max, rx = bx, ry = by
+                for y in max(minY, by-1)...min(maxY, by+1) {
+                    for x in max(minX, bx-1)...min(maxX, bx+1) {
+                        let value = cost(x, y, step: 1)
+                        if value < refined { refined = value; rx = x; ry = y }
+                    }
+                }
+                pairs.append((source, SIMD2(Double(rx), Double(h - 1 - ry)) - center))
+            }
+        }
+        guard pairs.count >= 3 else { return nil }
+        func fit(_ a: Int, _ b: Int) -> VideoPose? {
+            let p = pairs[b].source - pairs[a].source, q = pairs[b].destination - pairs[a].destination
+            guard simd_length(p) > 25, abs(simd_length(q) / simd_length(p) - 1) < 0.12 else { return nil }
+            let angle = atan2(p.x * q.y - p.y * q.x, simd_dot(p, q))
+            guard abs(angle) < 0.35 else { return nil }
+            let u = pairs[a].source, v = pairs[a].destination
+            let shift = v - SIMD2(cos(angle)*u.x - sin(angle)*u.y, sin(angle)*u.x + cos(angle)*u.y)
+            return .init(x: shift.x, y: shift.y, angle: angle)
+        }
+        func inliers(_ pose: VideoPose) -> [Int] {
+            pairs.indices.filter { index in
+                let pair = pairs[index]
+                let aligned = CGPoint(x: pair.source.x, y: pair.source.y).applying(pose.transform)
+                return hypot(aligned.x - pair.destination.x, aligned.y - pair.destination.y) <= 2.5
+            }
+        }
+        var consensus: [Int] = []
+        for a in 0..<pairs.count {
+            for b in (a+1)..<pairs.count {
+                if let pose = fit(a,b) {
+                    let matches = inliers(pose)
+                    if matches.count > consensus.count { consensus = matches }
+                }
+            }
+        }
+        guard consensus.count >= max(3, Int(Double(pairs.count) * 0.45)) else { return nil }
+        // Least-squares rigid fit on inliers.
+        let n = Double(consensus.count)
+        let p = consensus.reduce(SIMD2<Double>.zero) { $0 + pairs[$1].source } / n
+        let q = consensus.reduce(SIMD2<Double>.zero) { $0 + pairs[$1].destination } / n
+        var dot = 0.0, cross = 0.0
+        for index in consensus {
+            let a = pairs[index].source - p, b = pairs[index].destination - q
+            dot += simd_dot(a,b)
+            cross += a.x * b.y - a.y * b.x
+        }
+        let angle = atan2(cross, dot)
+        let shift = q - SIMD2(cos(angle)*p.x - sin(angle)*p.y, sin(angle)*p.x + cos(angle)*p.y)
+        return .init(x: shift.x, y: shift.y, angle: angle)
     }
 }

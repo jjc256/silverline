@@ -125,6 +125,10 @@ private struct Workbench: View {
                 FrameView(library: library, id: id, stocks: stocks)
             }
         }
+        .onChange(of: library.active, initial: true) { _, active in
+            UIApplication.shared.isIdleTimerDisabled = active != nil
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .sheet(isPresented: $showingManual) { manualControls }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType("com.adobe.raw-image") ?? .rawImage]) { result in
             do {
@@ -1400,6 +1404,15 @@ private struct FrameView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
+                if frame.input == .video {
+                    Toggle("Stabilize video", isOn: Binding(
+                        get: { settings.stabilizeVideo ?? false }, set: { settings.stabilizeVideo = $0 }))
+                        .font(.subheadline)
+                    if settings.stabilizeVideo == true {
+                        Text("Smooths camera motion with a small crop.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Text(selected.style)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1590,8 +1603,11 @@ private struct Microscope: View {
             let frame = try library.adoptVideo(recording, preview: preview, stock: stock)
             note("frame", frame.id.uuidString)
             await camera.chooseMode(.photo)
+            camera.hardware.stop()
             let began = Date()
-            library.enqueue([frame.id])
+            var settings = frame.settings
+            if CommandLine.arguments.contains("--stabilize-video") { settings.stabilizeVideo = true }
+            library.enqueue([frame.id], settings: settings)
             while true {
                 try await Task.sleep(for: .milliseconds(500))
                 guard let current = library.frames.first(where: { $0.id == frame.id }) else { throw FilmError.message("Frame vanished.") }

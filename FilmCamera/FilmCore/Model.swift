@@ -117,6 +117,7 @@ struct Settings: Codable, Sendable {
     var scanContrast: Float?
     var rawColor: Float?
     var scanSize: ScanSize?
+    var stabilizeVideo: Bool?
 }
 
 enum Input: String, Codable, Sendable {

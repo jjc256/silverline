@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+@preconcurrency import CoreMotion
 import ImageIO
 import Observation
 import UIKit
@@ -243,6 +244,9 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var droppedFrames = 0
     private var lateFrames = 0
     private var videoRecipeRowBytes: Int?
+    private let videoMotion = VideoMotionRecorder()
+    private var videoFieldOfView: Double = 0
+    private var videoFirstHostTime: Double?
 
     private func devices() -> [AVCaptureDevice] {
         let rear = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera,
@@ -457,7 +461,11 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                                        device: Self.modelIdentifier(), bias: bias)
                 info.meteringMode = self.mode.rawValue
                 if cropFactor > 1 { info.digitalZoomFactor = Double(cropFactor) }
+                let fieldOfView = Double(device.activeFormat.videoFieldOfView)
                 self.videoQueue.async {
+                    self.videoMotion.start()
+                    self.videoFieldOfView = fieldOfView
+                    self.videoFirstHostTime = nil
                     self.videoTarget = url
                     self.videoRotation = Double(rotation)
                     self.videoInfo = info
@@ -473,10 +481,11 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     func stopVideo() async throws -> Recording {
-        let (writer, target, recipe, info, error, dropped) = await withCheckedContinuation { continuation in
+        let (writer, target, recipe, info, error, dropped, motion) = await withCheckedContinuation { continuation in
             videoQueue.async {
+                let motion = self.videoMotion.stop(relativeTo: self.videoFirstHostTime, fieldOfView: self.videoFieldOfView)
                 let result = (self.videoWriter, self.videoTarget, self.videoRecipe, self.videoInfo, self.videoError,
-                              self.droppedFrames + self.lateFrames)
+                              self.droppedFrames + self.lateFrames, motion)
                 self.videoTarget = nil
                 self.videoWriter = nil
                 continuation.resume(returning: result)
@@ -500,6 +509,7 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             recipe.duration = CMTimeSubtract(last, first).seconds + 1 / recipe.frameRate
         }
         recipe.hasAudio = writer.hasAudio
+        recipe.motion = motion
         var finishedInfo = info
         finishedInfo.duration = recipe.duration
         finishedInfo.pixelWidth = recipe.width
@@ -556,6 +566,11 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             #endif
             let accepted = try writer.appendVideo(at: time) { output in
                 try encoder.encode(raw: base, rowBytes: rowBytes, rows: rows, recipe: recipe, into: output)
+            }
+            if accepted, videoFirstHostTime == nil {
+                let host = CMClockGetHostTimeClock()
+                let hostTime = session.synchronizationClock.map { CMSyncConvertTime(time, from: $0, to: host) } ?? time
+                if hostTime.isNumeric { videoFirstHostTime = hostTime.seconds }
             }
             if !accepted { lateFrames += 1 }
         } catch {
@@ -937,5 +952,58 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
         } else {
             completion(.failure(processingError ?? error ?? FilmError.message("The camera returned no source image.")))
         }
+    }
+}
+
+
+/// Core Motion reports rotation rates in device axes and timestamps in uptime
+/// seconds. Convert them to the capture host-clock timeline and retain only the
+/// samples spanning the recording.
+private final class VideoMotionRecorder: @unchecked Sendable {
+    private let manager = CMMotionManager()
+    private let operations = OperationQueue()
+    private let lock = NSLock()
+    private var samples: [VideoGyroSample] = []
+    private var generation = 0
+
+    init() {
+        operations.maxConcurrentOperationCount = 1
+        operations.qualityOfService = .userInitiated
+    }
+
+    func start() {
+        manager.stopGyroUpdates()
+        lock.lock()
+        generation += 1
+        let token = generation
+        samples.removeAll(keepingCapacity: true)
+        lock.unlock()
+        guard manager.isGyroAvailable else { return }
+        manager.gyroUpdateInterval = 0.01
+        let offset = CMClockGetTime(CMClockGetHostTimeClock()).seconds - ProcessInfo.processInfo.systemUptime
+        manager.startGyroUpdates(to: operations) { [weak self] data, _ in
+            guard let self, let data else { return }
+            let value = data.rotationRate
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.generation == token else { return }
+            self.samples.append(.init(time: data.timestamp + offset, x: value.x, y: value.y, z: value.z))
+        }
+    }
+
+    func stop(relativeTo origin: Double?, fieldOfView: Double) -> VideoGyroTrack? {
+        manager.stopGyroUpdates()
+        lock.lock()
+        defer { lock.unlock() }
+        generation += 1
+        defer { samples.removeAll(keepingCapacity: true) }
+        guard let origin, fieldOfView > 0, samples.count >= 2 else { return nil }
+        let relative = samples.compactMap { sample -> VideoGyroSample? in
+            let time = sample.time - origin
+            guard time >= -0.2, time.isFinite else { return nil }
+            return .init(time: time, x: sample.x, y: sample.y, z: sample.z)
+        }
+        guard relative.count >= 2, relative[0].time < 0.1 else { return nil }
+        return .init(horizontalFieldOfView: fieldOfView, samples: relative)
     }
 }
