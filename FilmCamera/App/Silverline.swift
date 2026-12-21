@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
-import Photos
+@preconcurrency import Photos
+import CryptoKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -36,6 +37,13 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
     private func runFixture() async {
         #if DEBUG
+        if CommandLine.arguments.contains("--check-previous-photos-saves") {
+            let summary = await PhotosExport.checkPreviousSaves(library: library)
+            if let data = try? JSONEncoder().encode(summary) {
+                try? data.write(to: library.directory.appending(path: "photos-reconciliation.json"), options: .atomic)
+            }
+            return
+        }
         if let index = CommandLine.arguments.firstIndex(of: "--resume-video"),
            CommandLine.arguments.indices.contains(index + 1),
            let id = UUID(uuidString: CommandLine.arguments[index + 1]),
@@ -127,7 +135,10 @@ private struct Workbench: View {
             }
         }
         .onChange(of: library.active, initial: true) { _, active in
-            UIApplication.shared.isIdleTimerDisabled = active != nil
+            UIApplication.shared.isIdleTimerDisabled = active != nil || library.photosCheckProgress != nil
+        }
+        .onChange(of: library.photosCheckProgress) { _, progress in
+            UIApplication.shared.isIdleTimerDisabled = progress != nil || library.active != nil
         }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .sheet(isPresented: $showingManual) { manualControls }
@@ -772,6 +783,10 @@ private struct LightTable: View {
                 Menu {
                     Button("Add test frame", action: addChart)
                     Button("Import DNG", action: importDNG)
+                    Button("Check previous Photos saves", systemImage: "checkmark.photo") {
+                        Task { _ = await PhotosExport.checkPreviousSaves(library: library) }
+                    }
+                    .disabled(library.photosCheckProgress != nil)
                     Button(selecting ? "Done selecting" : "Select frames") {
                         selecting.toggle()
                         selection.removeAll()
@@ -783,6 +798,12 @@ private struct LightTable: View {
                     Image(systemName: "ellipsis.circle").font(.title2)
                 }
                 .accessibilityLabel("Light table actions")
+            }
+            if let checking = library.photosCheckProgress {
+                HStack {
+                    ProgressView()
+                    Text(checking).font(.caption).foregroundStyle(.secondary)
+                }
             }
             if let progress = library.progress {
                 ProgressBlock(progress: progress)
@@ -1442,6 +1463,146 @@ private struct FrameView: View {
 }
 
 private enum PhotosExport {
+    struct CheckSummary: Codable, Sendable {
+        var eligible = 0
+        var matched = 0
+        var checkedResources = 0
+        var unreadable = 0
+        var limitedAccess = false
+        var error: String?
+    }
+
+    private struct Candidate: Sendable {
+        let frame: UUID
+        let run: UUID
+        let url: URL
+        let captureDate: Date?
+        let isVideo: Bool
+    }
+
+    @MainActor static func checkPreviousSaves(library: Library) async -> CheckSummary {
+        guard library.photosCheckProgress == nil else { return CheckSummary(error: "A Photos check is already running.") }
+        library.photosCheckProgress = "Checking previous saves…"
+        defer { library.photosCheckProgress = nil }
+        let frames = library.frames.filter { $0.finishedID != nil && !$0.savedToPhotos }
+        let directory = library.directory
+        var summary = CheckSummary(eligible: frames.count)
+        guard !frames.isEmpty else {
+            library.notice = "All developed frames are already marked as saved."
+            return summary
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            summary.error = "Allow Photos access in iPhone Settings to check previous saves."
+            library.notice = summary.error
+            return summary
+        }
+        summary.limitedAccess = status == .limited
+        let (matches, checked, unreadable) = await findMatches(frames: frames, directory: directory) { progress in
+            await MainActor.run { library.photosCheckProgress = progress }
+        }
+        summary.checkedResources = checked
+        summary.unreadable = unreadable
+        for candidate in matches {
+            do {
+                try library.recordPhotosSave(frame: candidate.frame, run: candidate.run)
+                if library.frames.first(where: { $0.id == candidate.frame })?.savedToPhotos == true {
+                    summary.matched += 1
+                }
+            } catch { summary.unreadable += 1 }
+        }
+        var message = "Marked \(summary.matched) of \(summary.eligible) developed frames as saved to Photos."
+        if summary.limitedAccess { message += " Photos access is limited to the selected items." }
+        if summary.unreadable > 0 { message += " \(summary.unreadable) files could not be checked." }
+        library.notice = message
+        return summary
+    }
+
+    /// Match exact original resources rather than filenames or capture dates alone.
+    /// All digests are calculated on-device; no photo data is exported.
+    nonisolated private static func findMatches(frames: [Frame], directory: URL,
+                                                progress: @Sendable (String) async -> Void) async -> ([Candidate], Int, Int) {
+        var byDigest: [Data: [Candidate]] = [:]
+        var candidates: [Candidate] = []
+        var unreadable = 0
+        for frame in frames {
+            guard let run = frame.finishedID else { continue }
+            let video = frame.input == .video
+            let url = frame.run(run, in: directory).appending(path: video ? "film.mov" : "scan.heic")
+            let date = video ? frame.date : Developer.captureDate(for: frame, source: frame.original(in: directory))
+            let candidate = Candidate(frame: frame.id, run: run, url: url, captureDate: date, isVideo: video)
+            if let digest = try? digestFile(url) {
+                byDigest[digest, default: []].append(candidate)
+                candidates.append(candidate)
+            } else { unreadable += 1 }
+        }
+        guard !candidates.isEmpty else { return ([], 0, unreadable) }
+        let assets = PHAsset.fetchAssets(with: nil)
+        var matched: [Candidate] = []
+        var checked = 0
+        for index in 0..<assets.count {
+            if Task.isCancelled || byDigest.isEmpty { break }
+            let asset = assets.object(at: index)
+            let isVideo = asset.mediaType == .video
+            guard isVideo || asset.mediaType == .image else { continue }
+            // Scan only resources named like Silverline exports or with the
+            // capture date of a candidate. A digest is still required to match.
+            let dateMatch = asset.creationDate.map { date in
+                candidates.contains { candidate in
+                    candidate.isVideo == isVideo && candidate.captureDate.map { abs($0.timeIntervalSince(date)) < 2 } == true
+                }
+            } ?? false
+            for resource in PHAssetResource.assetResources(for: asset) {
+                guard resource.type == (isVideo ? .video : .photo) else { continue }
+                let name = resource.originalFilename.lowercased()
+                let expectedName = isVideo ? "film.mov" : "scan.heic"
+                guard name == expectedName || dateMatch else { continue }
+                checked += 1
+                if checked == 1 || checked.isMultiple(of: 5) {
+                    await progress("Checking Photos · \(checked) files · \(matched.count) found")
+                }
+                do {
+                    let digest = try await digestResource(resource)
+                    if let matches = byDigest.removeValue(forKey: digest) { matched.append(contentsOf: matches) }
+                } catch { unreadable += 1 }
+            }
+        }
+        return (matched, checked, unreadable)
+    }
+
+    nonisolated private static func digestFile(_ url: URL) throws -> Data {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var digest = SHA256()
+        while let chunk = try file.read(upToCount: 1_048_576), !chunk.isEmpty { digest.update(data: chunk) }
+        return Data(digest.finalize())
+    }
+
+    private final class ResourceDigest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var digest = SHA256()
+        func update(_ data: Data) { lock.lock(); digest.update(data: data); lock.unlock() }
+        func finish() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return Data(digest.finalize())
+        }
+    }
+
+    nonisolated private static func digestResource(_ resource: PHAssetResource) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            let digest = ResourceDigest()
+            PHAssetResourceManager.default().requestData(for: resource, options: options) { data in
+                digest.update(data)
+            } completionHandler: { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: digest.finish()) }
+            }
+        }
+    }
+
     nonisolated static func save(_ url: URL, captureDate: Date? = nil, video: Bool = false) async throws {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw FilmError.message("This scan file is unavailable. Redevelop the frame before saving it.")

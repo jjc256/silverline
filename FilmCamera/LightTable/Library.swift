@@ -64,6 +64,7 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var progress: DevelopmentProgress?
     private(set) var paused = false
     var notice: String?
+    var photosCheckProgress: String?
     let directory: URL
     private let developer = Developer()
     private var task: Task<Void, Never>?
