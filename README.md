@@ -16,7 +16,7 @@ A simulator cannot test Bayer capture. Use **Add test frame** from the camera fa
 
 ## What the engine does
 
-The decoder uses Apple's system RAW demosaic and camera color calibration. It disables the available sharpening, denoising, gamut mapping, and local tone mapping controls and renders extended linear sRGB using the DNG's as-shot white balance. The 3:2 frame defaults to Large (up to 12 MP) when device memory allows, or Fine (up to 6 MP) on smaller-memory devices. **Development settings → Scan size** also offers Standard (up to 3 MP). Resolution is capped by the source size. Processed HEIC is inverse-transfer linearized for the simulation and stays labeled as a processed input. The reported clipping proxy counts linear RGB values at or above 1. It measures scene highlights and can include unclipped values. Reports also count out-of-gamut and nonfinite pixels separately.
+The decoder uses Apple's system RAW demosaic and camera color calibration. It disables the available sharpening, denoising, gamut mapping, and local tone mapping controls and renders extended linear sRGB using the DNG's as-shot white balance. The 3:2 frame defaults to Large (up to 12 MP) when device memory allows, or Fine (up to 6 MP) on smaller-memory devices. **Development settings → Scan size** also offers Standard (up to 3 MP). On supported iPhones choose ProRAW in the capture-format menu for up to 48 MP DNGs in auto exposure. The actual captured resolution is reported because iOS may choose a lower resolution based on the scene. The default 3:2 Full scan is up to 43.35 MP, using bounded overlapping GPU strips; a paused Full run restarts from the beginning. ProRAW is a computational, demosaiced input. Its reversible tone mapping, sharpening and noise-reduction rendering controls are disabled. The DNG baseline exposure is retained to normalize scene values, and automatic scene balance meters the same midtone target as Bayer RAW. Resolution is capped by the source size. Processed HEIC is inverse-transfer linearized for the simulation and stays labeled as a processed input. The reported clipping proxy counts linear RGB values at or above 1. It measures scene highlights and can include unclipped values. Reports also count out-of-gamut and nonfinite pixels separately.
 
 The Metal pipeline reconstructs a nonnegative surrogate spectrum at 16 evenly spaced wavelengths from 380 to 720 nm. The basis reproduces linear sRGB's CIE XYZ values under the tabulated observer. An RGB camera can admit multiple spectra with the same color. The reconstructed spectrum is one plausible representative. Phase reverses the wavelength axis before transport.
 
@@ -64,7 +64,7 @@ The smoke test runs real Metal development against the synthetic scene and check
 
 ### macOS renderer
 
-The command-line renderer runs the same Metal kernels and DNG decoder. It takes a DNG or a synthetic chart, a new output directory, and a stock ID (see `FilmCamera/Resources/Stocks.json`). Add `--literal` to evaluate the full crystal count.
+The command-line renderer runs the same Metal kernels and DNG decoder. It takes a DNG or a synthetic chart, a new output directory, and a stock ID (see `FilmCamera/Resources/Stocks.json`). Add `--literal` to evaluate the full crystal count. Add `--proraw` for the ProRAW decoding and full-size development path.
 
 ```sh
 Tools/render/build.sh /tmp/silverline-render

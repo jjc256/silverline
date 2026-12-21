@@ -151,6 +151,10 @@ private struct Workbench: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Manual exposure").font(.title.weight(.semibold))
                 Toggle("Manual capture", isOn: $manual)
+                    .disabled(camera.input == .proRAW && camera.preferProRAW)
+                if camera.input == .proRAW && camera.preferProRAW {
+                    Text("48 MP ProRAW uses automatic exposure and multi-frame capture.").font(.caption).foregroundStyle(.secondary)
+                }
                 Group {
                     Text("ISO \(Int(iso))")
                     Slider(value: $iso, in: 25...1600, step: 25).accessibilityLabel("ISO")
@@ -203,7 +207,7 @@ private struct Workbench: View {
                 guard camera.canCapture else { return }
                 guard let stock = stocks.first else { throw FilmError.message("The stock library could not be loaded.") }
                 let bracketed = !manual && camera.bracket > 0
-                try library.checkStorage(bracketed ? 240_000_000 : 80_000_000)
+                try library.checkStorage(bracketed || camera.input == .proRAW ? 240_000_000 : 80_000_000)
                 let photos = try await camera.capture(useBracket: bracketed)
                 if bracketed, photos.count == 3 {
                     let ordered = photos.sorted { ($0.info.bracketEV ?? 0) < ($1.info.bracketEV ?? 0) }
@@ -216,6 +220,9 @@ private struct Workbench: View {
                     try library.capture(data: photo.data, preview: photo.preview, input: photo.input,
                                         info: photo.info, stock: stock)
                     if bracketed { library.notice = "Bracket incomplete. Saved the exposure closest to the metered exposure." }
+                    if photo.input == .proRAW, camera.preferProRAW, let mp = photo.info.megapixels, mp < 40 {
+                        library.notice = "The camera returned \(mp.formatted(.number.precision(.fractionLength(1)))) MP ProRAW at MAX. iOS selects the available resolution based on capture conditions."
+                    }
                 }
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } catch { library.notice = error.localizedDescription }
@@ -412,18 +419,35 @@ private struct Workbench: View {
                     .onChange(of: camera.metering) { camera.configureMeter(manual: manual) }
                 }
             }
-            if let input = camera.input, input != .bayer, !camera.fallbackAllowed {
+            if let input = camera.input, input != .bayer, !(input == .proRAW && camera.preferProRAW), !camera.fallbackAllowed {
                 Button("Use \(input.rawValue)") { camera.fallbackAllowed = true }
                     .buttonStyle(.bordered)
                 Text(camera.status).font(.caption).multilineTextAlignment(.center)
             }
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(camera.input?.rawValue ?? "Camera offline")
+                    if camera.supportsProRAW {
+                        Menu {
+                            Button("Bayer RAW · 12 MP") {
+                                Task { await camera.chooseProRAW(false); applyManual() }
+                            }
+                            Button("ProRAW · up to 48 MP") {
+                                manual = false
+                                Task { await camera.chooseProRAW(true); applyManual() }
+                            }
+                        } label: {
+                            Label(camera.input == .proRAW ? "ProRAW MAX" : "Bayer RAW", systemImage: "chevron.down")
+                                .font(.caption.weight(.medium))
+                        }
+                        .disabled(camera.busy)
+                        .accessibilityLabel("Capture format")
+                    } else {
+                        Text(camera.input?.rawValue ?? "Camera offline")
+                    }
                     TimelineView(.periodic(from: .now, by: 10)) { _ in
                         let value = try? library.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                         if let bytes = value?.volumeAvailableCapacityForImportantUsage {
-                            Text("≈\(max(0, bytes / 35_000_000)) frames").foregroundStyle(.secondary)
+                            Text("≈\(max(0, bytes / (camera.input == .proRAW ? 90_000_000 : 35_000_000))) frames").foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -993,7 +1017,8 @@ private struct FrameView: View {
                     if library.active != id && frame.state != .queued {
                         controls(frame)
                     }
-                    Text(frame.input.rawValue).font(.callout.monospaced())
+                    Text(frame.input.rawValue + (frame.capture.megapixels.map { " · " + $0.formatted(.number.precision(.fractionLength(1))) + " MP" } ?? ""))
+                        .font(.callout.monospaced())
                     Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.seconds.formatted(.number.precision(.fractionLength(4)))) s · ƒ/\(frame.capture.aperture.formatted(.number.precision(.fractionLength(1))))")
                         .font(.caption)
                     Text(frame.capture.lens + " · " + frame.date.formatted())
@@ -1170,9 +1195,9 @@ private struct FrameView: View {
                 Picker("Quality", selection: $settings.quality) {
                     ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
                 }
-                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize },
+                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
                                                        set: { settings.scanSize = $0 })) {
-                    ForEach(ScanSize.allCases.filter(\.supported), id: \.self) { Text($0.name).tag($0) }
+                    ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
                 }
                 setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
                 setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")

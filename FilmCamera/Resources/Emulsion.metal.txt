@@ -3,9 +3,9 @@ using namespace metal;
 template <typename T> T square(T value) { return value * value; }
 
 struct Film {
-    uint4 geometry; // width, height, frame seed, reserved
+    uint4 geometry; // width, local height, frame seed, global row origin
     uint4 flags;    // tile row, reverse wavelength, silver, literal
-    uint4 population; // crystals per cell, remainder
+    uint4 population; // crystals per cell, remainder, full frame long side
     float4 transport; // base microns, n, backing absorption, scene exposure
     float4 bath;      // fog, time, degrees C, agitation
     float4 attenuation;
@@ -69,7 +69,7 @@ kernel void spreadAcross(device const half4* scene [[buffer(0)]], device half* b
                          uint2 xy [[thread_position_in_grid]]) {
     xy.y += f.flags.x;
     uint pixel = indexAt(int2(xy), f);
-    float footprint = 2 * f.transport.x * float(max(f.geometry.x, f.geometry.y)) / 36000;
+    float footprint = 2 * f.transport.x * float(f.population.z) / 36000;
     float3 rgb[17];
     for (int t = -8; t <= 8; ++t) {
         int offset = int(round(float(t) * max(0.5f, footprint / 4)));
@@ -90,7 +90,7 @@ kernel void expose(device const half4* scene [[buffer(0)]], device const half* b
                    constant Film& f [[buffer(4)]], uint2 xy [[thread_position_in_grid]]) {
     xy.y += f.flags.x;
     uint pixel = indexAt(int2(xy), f);
-    float footprint = 2 * f.transport.x * float(max(f.geometry.x, f.geometry.y)) / 36000;
+    float footprint = 2 * f.transport.x * float(f.population.z) / 36000;
     float3 center = sceneLight(float3(scene[pixel].xyz), f);
     float3 neighbors = 0;
     for (int axis = 0; axis < 2; ++axis) {
@@ -128,7 +128,7 @@ kernel void develop(device const half4* exposure [[buffer(0)]], device half4* dy
     float3 mass[4] = {0, 0, 0, 0};
     float rate = 2.3f * f.bath.y * exp((f.bath.z - 38) * 0.085f) * pow(f.bath.w, 0.3f);
     for (uint layer = 0; layer < layers; ++layer) {
-        uint cell = pixel * layers + layer;
+        uint cell = (pixel + f.geometry.w * f.geometry.x) * layers + layer;
         uint count = f.population.x + uint(cell < f.population.y);
         uint samples = f.flags.w ? count : min(count, 64u);
         uint key = mixBits(f.geometry.z ^ cell);

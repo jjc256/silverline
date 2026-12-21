@@ -75,14 +75,19 @@ enum ScanSize: Int, Codable, CaseIterable, Sendable {
     case standard = 2160
     case fine = 3072
     case large = 4242
+    case full = 8064
 
-    static var defaultSize: ScanSize { large.supported ? .large : .fine }
+    static func defaultSize(for input: Input) -> ScanSize {
+        if input == .proRAW && full.supported { return .full }
+        return large.supported ? .large : .fine
+    }
 
     var name: String {
         switch self {
         case .standard: "Standard · up to 3 MP"
         case .fine: "Fine · up to 6 MP"
         case .large: "Large · up to 12 MP"
+        case .full: "Full · up to 43 MP"
         }
     }
 
@@ -92,7 +97,11 @@ enum ScanSize: Int, Codable, CaseIterable, Sendable {
     }
 
     var supported: Bool {
-        self != .large || ProcessInfo.processInfo.physicalMemory >= 6_000_000_000
+        switch self {
+        case .full: ProcessInfo.processInfo.physicalMemory >= 10_000_000_000
+        case .large: ProcessInfo.processInfo.physicalMemory >= 6_000_000_000
+        default: true
+        }
     }
 }
 
@@ -155,6 +164,12 @@ struct CaptureInfo: Codable, Sendable {
     var device: String?
     var bias: Float = 0
     var digitalZoomFactor: Double?
+    var pixelWidth: Int?
+    var pixelHeight: Int?
+    var megapixels: Double? {
+        guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else { return nil }
+        return Double(pixelWidth) * Double(pixelHeight) / 1_000_000
+    }
 }
 
 enum FilmError: LocalizedError {
@@ -342,7 +357,7 @@ struct ScanCalibration {
 
 /// Estimate a subject exposure from the central portion of the scene.
 enum SceneBalance {
-    static func correction(for values: [Float]) -> Float {
+    static func correction(for values: [Float], maximumBrightening: Float = 1.65) -> Float {
         let sorted = values.filter { $0.isFinite && $0 >= 0 }.sorted()
         guard !sorted.isEmpty else { return 0 }
         let middle = sorted[sorted.count / 2]
@@ -350,7 +365,7 @@ enum SceneBalance {
         // Preserve the intent of a broadly bright or dark scene. A sparse
         // bright light should not prevent a modest correction of dim midtones.
         if middle < 0.085 && upper < 0.32 {
-            return min(1.65, log2(0.085 / max(0.012, middle))) * 0.9
+            return min(maximumBrightening, log2(0.085 / max(0.012, middle))) * 0.9
         }
         if middle > 0.33 {
             return max(-1, log2(0.33 / middle))

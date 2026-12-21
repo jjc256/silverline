@@ -60,7 +60,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 15
+    static let revision = 16
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>
@@ -111,7 +111,7 @@ actor Developer {
             await progress(.init(stage: "Decoding sensor", tiles: 0, total: 1, tileHeight: 0, elapsed: 0))
             try Task.checkCancellation()
             let original = sourceOverride ?? frame.original(in: directory)
-            let size = settings.scanSize ?? ScanSize.defaultSize
+            let size = settings.scanSize ?? ScanSize.defaultSize(for: frame.input)
             guard size.supported else { throw FilmError.message("Choose a smaller scan size for this device.") }
             let scene = try SceneDecoder.frame(SceneDecoder.image(url: original, input: frame.input, maxLongSide: CGFloat(size.rawValue),
                                                                  rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),
@@ -122,9 +122,16 @@ actor Developer {
             report.width = width
             report.height = height
             let pixels = width * height
-            report.gpuWorkingBytes = pixels * 56
+            let tiled = pixels > 12_000_000
+            let stripeRows = 384
+            // The vertical scatter reaches eight taps at the physical footprint.
+            // The dye diffusion adds a one-pixel border beyond that.
+            let footprint = 2 * Double(frame.stock.baseMicrons) * Double(max(width, height)) / 36_000
+            let halo = Int(ceil(8 * max(0.5, footprint / 4))) + 2
+            let stripeCapacity = min(height, stripeRows + 2 * halo) * width
+            report.gpuWorkingBytes = tiled ? pixels * 24 + stripeCapacity * 56 : pixels * 56
             func buffer(_ bytes: Int) throws -> any MTLBuffer {
-                guard let result = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                guard bytes <= device.maxBufferLength, let result = device.makeBuffer(length: bytes, options: .storageModeShared) else {
                     throw FilmError.message("There is insufficient memory to develop this frame.")
                 }
                 return result
@@ -132,7 +139,7 @@ actor Developer {
             let input = try buffer(pixels * 8)
             // The 16-band horizontal pass and four cloud subcells have the
             // same stride and do not overlap in lifetime.
-            let scratch = try buffer(pixels * 32)
+            let scratch = try buffer((tiled ? stripeCapacity : pixels) * 32)
             let exposed = try buffer(pixels * 8)
             let negative = try buffer(pixels * 4)
             let scan = try buffer(pixels * 4)
@@ -168,7 +175,9 @@ actor Developer {
                                          + 0.0722 * Float(Float16(bitPattern: p.z)))
                     }
                 }
-                balance = SceneBalance.correction(for: luminance)
+                // ProRAW's HDR scene values can contain more highlight headroom;
+                // meter the same central midtone target with a wider compensation range.
+                balance = SceneBalance.correction(for: luminance, maximumBrightening: frame.input == .proRAW ? 4 : 1.65)
             }
             report.automaticBalanceEV = balance
             report.stages["Decoding sensor"] = Date().timeIntervalSince(start)
@@ -206,7 +215,7 @@ actor Developer {
             var uniforms = Uniforms(
                 geometry: [UInt32(width), UInt32(height), frame.seed, 0],
                 flags: [0, stock.reverse ? 1 : 0, stock.silver ? 1 : 0, settings.quality == .literal ? 1 : 0],
-                population: [UInt32(stock.crystals / cells), UInt32(stock.crystals % cells), 0, 0],
+                population: [UInt32(stock.crystals / cells), UInt32(stock.crystals % cells), UInt32(max(width, height)), 0],
                 transport: [stock.baseMicrons, stock.index, stock.backing, scale],
                 bath: [stock.fog, settings.time, settings.temperature, settings.agitation],
                 attenuation: vector(stock.attenuation), sensitivity: sensitivity,
@@ -230,64 +239,135 @@ actor Developer {
                 printSlope4: calibration.printSlopes[4], printSlope5: calibration.printSlopes[5])
             let dyeURL = run.appending(path: "dye.bin")
             let exposureURL = run.appending(path: "exposure.bin")
-            let stages: [(kernel: String, title: String, buffers: [any MTLBuffer],
-                          checkpoint: (URL, any MTLBuffer)?)] = [
-                ("spreadAcross", "Spreading 16 wavelength bands", [input, scratch, bandBuffer], nil),
-                ("expose", "Exposing emulsion", [input, scratch, exposed, bandBuffer], (exposureURL, exposed)),
-                ("develop", "Developing fast and slow grains", [exposed, scratch, coverageBuffer], (dyeURL, scratch)),
-                ("fixAndScan", "Diffusing dye and scanning", [scratch, negative, scan, bandBuffer], nil)
-            ]
-            let tileRows = ProcessInfo.processInfo.thermalState == .nominal ? 32 : 12
-            let tilesPerStage = (height + tileRows - 1) / tileRows
-            let total = 1 + stages.count * tilesPerStage
-            var done = 1
-            func restore(_ url: URL, into buffer: any MTLBuffer) -> Bool {
-                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-                      data.count == buffer.length else { return false }
-                data.copyBytes(to: buffer.contents().assumingMemoryBound(to: UInt8.self), count: data.count)
-                return true
-            }
-            let hasExposure = restore(exposureURL, into: exposed)
-            let hasDye = hasExposure && restore(dyeURL, into: scratch)
+            if tiled {
+                let stripeInput = try buffer(stripeCapacity * 8)
+                let stripeExposure = try buffer(stripeCapacity * 8)
+                let stripeNegative = try buffer(stripeCapacity * 4)
+                let stripeScan = try buffer(stripeCapacity * 4)
+                let stages: [(String, String, [any MTLBuffer])] = [
+                    ("spreadAcross", "Spreading 16 wavelength bands", [stripeInput, scratch, bandBuffer]),
+                    ("expose", "Exposing emulsion", [stripeInput, scratch, stripeExposure, bandBuffer]),
+                    ("develop", "Developing fast and slow grains", [stripeExposure, scratch, coverageBuffer]),
+                    ("fixAndScan", "Diffusing dye and scanning", [scratch, stripeNegative, stripeScan, bandBuffer])
+                ]
+                let rowTile = 16
+                let stripes = (height + stripeRows - 1) / stripeRows
+                var total = 0
+                for startRow in stride(from: 0, to: height, by: stripeRows) {
+                    let localHeight = min(height, startRow + stripeRows + halo) - max(0, startRow - halo)
+                    total += stages.count * ((localHeight + rowTile - 1) / rowTile)
+                }
+                var done = 0
+                for (stripe, startRow) in stride(from: 0, to: height, by: stripeRows).enumerated() {
+                    let first = max(0, startRow - halo)
+                    let end = min(height, startRow + stripeRows + halo)
+                    let localHeight = end - first
+                    let rows = min(stripeRows, height - startRow)
+                    let firstPixel = first * width
+                    let cropPixel = (startRow - first) * width
+                    let outputPixel = startRow * width
+                    stripeInput.contents().copyMemory(from: input.contents().advanced(by: firstPixel * 8),
+                                                       byteCount: localHeight * width * 8)
+                    uniforms.geometry.y = UInt32(localHeight)
+                    uniforms.geometry.w = UInt32(first)
+                    for (name, title, bindings) in stages {
+                        guard let pipeline = pipelines[name] else { throw FilmError.message("Kernel unavailable.") }
+                        let began = Date()
+                        for row in stride(from: 0, to: localHeight, by: rowTile) {
+                            try Task.checkCancellation()
+                            let thermal = ProcessInfo.processInfo.thermalState
+                            if report.thermals.last != Thermal.label { report.thermals.append(Thermal.label) }
+                            if thermal == .critical || (thermal == .serious && !settings.overrideThermal) { throw DevelopmentPause.hot }
+                            await progress(.init(stage: "\(title) · strip \(stripe + 1)/\(stripes)",
+                                                 tiles: done, total: total, tileHeight: rowTile,
+                                                 elapsed: Date().timeIntervalSince(start)))
+                            guard let command = commands.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                                throw FilmError.message("Could not start a compute tile.")
+                            }
+                            encoder.setComputePipelineState(pipeline)
+                            for (binding, value) in bindings.enumerated() { encoder.setBuffer(value, offset: 0, index: binding) }
+                            uniforms.flags.x = UInt32(row)
+                            encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: bindings.count)
+                            encoder.dispatchThreads(MTLSize(width: width, height: min(rowTile, localHeight - row), depth: 1),
+                                                    threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1))
+                            encoder.endEncoding()
+                            command.commit()
+                            await command.completed()
+                            if let error = command.error { throw error }
+                            done += 1
+                        }
+                        report.stages[title, default: 0] += Date().timeIntervalSince(began)
+                    }
+                    for (source, destination, bytes) in [(stripeExposure, exposed, 8), (stripeNegative, negative, 4), (stripeScan, scan, 4)] {
+                        destination.contents().advanced(by: outputPixel * bytes)
+                            .copyMemory(from: source.contents().advanced(by: cropPixel * bytes), byteCount: rows * width * bytes)
+                    }
+                    try Self.writeReport(report, to: reportURL)
+                }
+                // Store the full exposure for the microscope; stripe-local intermediates
+                // are discarded and a paused full-resolution run restarts safely.
+                try Data(bytesNoCopy: exposed.contents(), count: exposed.length, deallocator: .none)
+                    .write(to: exposureURL, options: .atomic)
+            } else {
+                let stages: [(kernel: String, title: String, buffers: [any MTLBuffer],
+                              checkpoint: (URL, any MTLBuffer)?)] = [
+                    ("spreadAcross", "Spreading 16 wavelength bands", [input, scratch, bandBuffer], nil),
+                    ("expose", "Exposing emulsion", [input, scratch, exposed, bandBuffer], (exposureURL, exposed)),
+                    ("develop", "Developing fast and slow grains", [exposed, scratch, coverageBuffer], (dyeURL, scratch)),
+                    ("fixAndScan", "Diffusing dye and scanning", [scratch, negative, scan, bandBuffer], nil)
+                ]
+                let tileRows = ProcessInfo.processInfo.thermalState == .nominal ? 32 : 12
+                let tilesPerStage = (height + tileRows - 1) / tileRows
+                let total = 1 + stages.count * tilesPerStage
+                var done = 1
+                func restore(_ url: URL, into buffer: any MTLBuffer) -> Bool {
+                    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                          data.count == buffer.length else { return false }
+                    data.copyBytes(to: buffer.contents().assumingMemoryBound(to: UInt8.self), count: data.count)
+                    return true
+                }
+                let hasExposure = restore(exposureURL, into: exposed)
+                let hasDye = hasExposure && restore(dyeURL, into: scratch)
 
-            for (index, stage) in stages.enumerated() {
-                if (index < 2 && hasExposure) || (index == 2 && hasDye) {
-                    done += tilesPerStage
-                    continue
-                }
-                let stageStart = Date()
-                guard let pipeline = pipelines[stage.kernel] else { throw FilmError.message("Kernel unavailable.") }
-                for row in stride(from: 0, to: height, by: tileRows) {
-                    try Task.checkCancellation()
-                    let thermal = ProcessInfo.processInfo.thermalState
-                    if report.thermals.last != Thermal.label { report.thermals.append(Thermal.label) }
-                    if thermal == .critical || (thermal == .serious && !settings.overrideThermal) {
-                        throw DevelopmentPause.hot
+                for (index, stage) in stages.enumerated() {
+                    if (index < 2 && hasExposure) || (index == 2 && hasDye) {
+                        done += tilesPerStage
+                        continue
                     }
-                    await progress(.init(stage: stage.title, tiles: done, total: total, tileHeight: tileRows,
-                                         elapsed: Date().timeIntervalSince(start)))
-                    guard let command = commands.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-                        throw FilmError.message("Could not start a compute tile.")
+                    let stageStart = Date()
+                    guard let pipeline = pipelines[stage.kernel] else { throw FilmError.message("Kernel unavailable.") }
+                    for row in stride(from: 0, to: height, by: tileRows) {
+                        try Task.checkCancellation()
+                        let thermal = ProcessInfo.processInfo.thermalState
+                        if report.thermals.last != Thermal.label { report.thermals.append(Thermal.label) }
+                        if thermal == .critical || (thermal == .serious && !settings.overrideThermal) {
+                            throw DevelopmentPause.hot
+                        }
+                        await progress(.init(stage: stage.title, tiles: done, total: total, tileHeight: tileRows,
+                                             elapsed: Date().timeIntervalSince(start)))
+                        guard let command = commands.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                            throw FilmError.message("Could not start a compute tile.")
+                        }
+                        encoder.setComputePipelineState(pipeline)
+                        for (binding, value) in stage.buffers.enumerated() { encoder.setBuffer(value, offset: 0, index: binding) }
+                        uniforms.flags.x = UInt32(row)
+                        encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: stage.buffers.count)
+                        encoder.dispatchThreads(MTLSize(width: width, height: min(tileRows, height - row), depth: 1),
+                                                threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth,
+                                                                              height: 1, depth: 1))
+                        encoder.endEncoding()
+                        command.commit()
+                        await command.completed()
+                        if let error = command.error { throw error }
+                        done += 1
                     }
-                    encoder.setComputePipelineState(pipeline)
-                    for (binding, value) in stage.buffers.enumerated() { encoder.setBuffer(value, offset: 0, index: binding) }
-                    uniforms.flags.x = UInt32(row)
-                    encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: stage.buffers.count)
-                    encoder.dispatchThreads(MTLSize(width: width, height: min(tileRows, height - row), depth: 1),
-                                            threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth,
-                                                                          height: 1, depth: 1))
-                    encoder.endEncoding()
-                    command.commit()
-                    await command.completed()
-                    if let error = command.error { throw error }
-                    done += 1
+                    if let (checkpoint, output) = stage.checkpoint {
+                        try Data(bytesNoCopy: output.contents(), count: output.length, deallocator: .none)
+                            .write(to: checkpoint, options: .atomic)
+                    }
+                    report.stages[stage.title] = Date().timeIntervalSince(stageStart)
+                    try Self.writeReport(report, to: reportURL)
                 }
-                if let (checkpoint, output) = stage.checkpoint {
-                    try Data(bytesNoCopy: output.contents(), count: output.length, deallocator: .none)
-                        .write(to: checkpoint, options: .atomic)
-                }
-                report.stages[stage.title] = Date().timeIntervalSince(stageStart)
-                try Self.writeReport(report, to: reportURL)
             }
             try Task.checkCancellation()
             let metadata = Self.exportMetadata(for: frame, source: original)
@@ -403,14 +483,19 @@ actor Developer {
         let graphics = CGContext(data: buffer.contents(), width: width, height: height, bitsPerComponent: 8,
                                  bytesPerRow: width * 4, space: SceneDecoder.display,
                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        let encoded = NSMutableData()
+        let temporary = url.deletingLastPathComponent().appending(path: "." + url.lastPathComponent + ".tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
         guard let image = graphics?.makeImage(),
-              let destination = CGImageDestinationCreateWithData(encoded, type.identifier as CFString, 1, nil) else {
+              let destination = CGImageDestinationCreateWithURL(temporary as CFURL, type.identifier as CFString, 1, nil) else {
             throw FilmError.message("Could not create a \(type.identifier) export.")
         }
         CGImageDestinationAddImage(destination, image, metadata)
         guard CGImageDestinationFinalize(destination) else { throw FilmError.message("Image export failed.") }
-        try (encoded as Data).write(to: url, options: .atomic)
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: url)
+        }
     }
 }
 

@@ -4,9 +4,10 @@ import Foundation
     static func main() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
         let options = Set(args.dropFirst(4))
-        guard args.count >= 4, options.isSubset(of: ["--literal", "--heic"]),
-              args[1] != "--chart" || !options.contains("--heic") else {
-            throw FilmError.message("Usage: render RESOURCES SOURCE|--chart NEW_OUTPUT_DIR STOCK [--literal] [--heic]")
+        guard args.count >= 4, options.isSubset(of: ["--literal", "--heic", "--proraw"]),
+              args[1] != "--chart" || !(options.contains("--heic") || options.contains("--proraw")),
+              !(options.contains("--heic") && options.contains("--proraw")) else {
+            throw FilmError.message("Usage: render RESOURCES SOURCE|--chart NEW_OUTPUT_DIR STOCK [--literal] [--heic|--proraw]")
         }
         let resources = URL(fileURLWithPath: args[0])
         let source = URL(fileURLWithPath: args[1])
@@ -18,8 +19,8 @@ import Foundation
         guard let stock = try Stock.load(resources: resources).first(where: { $0.id == args[3] }) else {
             throw FilmError.message("Unknown stock ID. Check Resources/Stocks.json for available stocks.")
         }
-        let input: Input = isChart ? .chart : options.contains("--heic") ? .heic : .imported
-        let info = input == .imported ? try SceneDecoder.importInfo(url: source, requireDNG: false)
+        let input: Input = isChart ? .chart : options.contains("--heic") ? .heic : options.contains("--proraw") ? .proRAW : .imported
+        let info = (input == .imported || input == .proRAW) ? try SceneDecoder.importInfo(url: source, requireDNG: false)
             : CaptureInfo(iso: Double(stock.iso))
         var settings = Settings()
         settings.quality = options.contains("--literal") ? .literal : .equivalent

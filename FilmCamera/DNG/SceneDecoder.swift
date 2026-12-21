@@ -45,6 +45,8 @@ enum SceneDecoder {
         info.aperture = exif?[kCGImagePropertyExifFNumber as String] as? Double ?? 2
         info.focalLength = exif?[kCGImagePropertyExifFocalLength as String] as? Double
         info.orientation = (properties?[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
+        info.pixelWidth = (properties?[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
+        info.pixelHeight = (properties?[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
         return info
     }
 
@@ -84,7 +86,10 @@ enum SceneDecoder {
         }
         raw.boostAmount = 0
         raw.boostShadowAmount = 0
-        // Retain the DNG baseline exposure for the selected sensor.
+        // BaselineExposure normalizes the DNG's stored scene values. Keep it for
+        // both inputs: ProRAW otherwise becomes several stops too dark at high ISO.
+        // Creative local and global tone mapping are independently disabled.
+        raw.exposure = 0
         raw.shadowBias = 0
         raw.localToneMapAmount = 0
         raw.luminanceNoiseReductionAmount = 0

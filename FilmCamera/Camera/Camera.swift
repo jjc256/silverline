@@ -68,6 +68,8 @@ struct Shot: Sendable {
     var exposureLocked = false
     var bracket: Float = 0
     var supportsBracket = false
+    var supportsProRAW = false
+    private(set) var preferProRAW = false
     var meterReading: Int?
     private var captureRotation: AVCaptureDevice.RotationCoordinator?
     private var spotPoint = CGPoint(x: 0.5, y: 0.5)
@@ -90,7 +92,7 @@ struct Shot: Sendable {
 
     var canCapture: Bool {
         guard !busy, !zooming, let input else { return false }
-        return input == .bayer || fallbackAllowed
+        return input == .bayer || (input == .proRAW && preferProRAW) || fallbackAllowed
     }
 
     func start() async {
@@ -111,7 +113,7 @@ struct Shot: Sendable {
         busy = true
         defer { busy = false }
         do {
-            input = try await hardware.configure(id: id)
+            input = try await hardware.configure(id: id, preferProRAW: preferProRAW)
             selected = id
             if !retainZoom { zoom = lenses.first { $0.id == id }?.opticalZoom ?? 1 }
             hardware.setMeterCrop(cropFactor)
@@ -119,15 +121,22 @@ struct Shot: Sendable {
                 AVCaptureDevice.RotationCoordinator(device: $0, previewLayer: nil)
             }
             exposureLocked = false
+            supportsProRAW = await hardware.proRAWAvailable()
             supportsBracket = await hardware.bracketAvailable()
             if !supportsBracket { bracket = 0 }
             // Choosing the selfie camera explicitly opts into its labeled processed capture when RAW is unavailable.
             fallbackAllowed = lenses.first(where: { $0.id == id })?.front == true
-            status = input == .bayer ? "Bayer RAW" : "This lens and capture format do not expose Bayer RAW."
+            status = input == .bayer ? "Bayer RAW" : input == .proRAW && preferProRAW ? "Apple ProRAW · up to 48 MP" : "This lens and capture format do not expose Bayer RAW."
         } catch {
             input = nil
             status = error.localizedDescription
         }
+    }
+
+    func chooseProRAW(_ enabled: Bool) async {
+        guard !busy, !selected.isEmpty else { return }
+        preferProRAW = enabled
+        await select(selected, retainZoom: true)
     }
 
     func capture(useBracket: Bool) async throws -> [Shot] {
@@ -164,6 +173,7 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var reading: Int?
     private var device: AVCaptureDevice?
     private var pending: [Int64: PhotoReceiver] = [:]
+    private var preferProRAW = false
 
     private func devices() -> [AVCaptureDevice] {
         let rear = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera,
@@ -212,18 +222,18 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    func configure(id: String) async throws -> Input {
+    func configure(id: String, preferProRAW: Bool) async throws -> Input {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
-                    let format = try self.configureOnQueue(id: id)
+                    let format = try self.configureOnQueue(id: id, preferProRAW: preferProRAW)
                     continuation.resume(returning: format)
                 } catch { continuation.resume(throwing: error) }
             }
         }
     }
 
-    private func configureOnQueue(id: String) throws -> Input {
+    private func configureOnQueue(id: String, preferProRAW: Bool) throws -> Input {
         if session.isRunning { session.stopRunning() }
         bins = []
         reading = nil
@@ -243,13 +253,19 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 guard session.canAddOutput(output) else { throw FilmError.message("Photo capture is unavailable.") }
                 session.addOutput(output)
             }
+            if output.isAppleProRAWSupported { output.isAppleProRAWEnabled = camera.position == .back }
+            self.preferProRAW = preferProRAW && camera.position == .back && output.isAppleProRAWSupported
             if !session.outputs.contains(meter), session.canAddOutput(meter) {
                 meter.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
                 meter.alwaysDiscardsLateVideoFrames = true
                 meter.setSampleBufferDelegate(self, queue: queue)
                 session.addOutput(meter)
             }
-            if output.isAppleProRAWSupported { output.isAppleProRAWEnabled = camera.position == .back }
+            if let dimensions = camera.activeFormat.supportedMaxPhotoDimensions.max(by: {
+                Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+            }), self.preferProRAW {
+                output.maxPhotoDimensions = dimensions
+            }
             output.maxPhotoQualityPrioritization = .quality
             try camera.lockForConfiguration()
             camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1)
@@ -258,17 +274,36 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         session.startRunning()
         guard session.isRunning else { throw FilmError.message("The capture session did not start.") }
+        if self.preferProRAW, let pixel = output.availableRawPhotoPixelFormatTypes.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat) {
+            let prepared = AVCapturePhotoSettings(rawPixelFormatType: pixel)
+            prepared.maxPhotoDimensions = output.maxPhotoDimensions
+            prepared.photoQualityPrioritization = .quality
+            output.setPreparedPhotoSettingsArray([prepared], completionHandler: nil)
+        }
         return bestFormat().0
     }
 
     private func bestFormat() -> (Input, OSType?) {
         let formats = output.availableRawPhotoPixelFormatTypes
+        if preferProRAW, let pro = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat) { return (.proRAW, pro) }
         if let bayer = formats.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat) { return (.bayer, bayer) }
         if let pro = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat) { return (.proRAW, pro) }
         return (.heic, nil)
     }
 
     func stop() { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
+
+    func proRAWAvailable() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let available = self.output.availableRawPhotoPixelFormatTypes.contains(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
+                let maxPixels = self.device?.activeFormat.supportedMaxPhotoDimensions.map {
+                    Int64($0.width) * Int64($0.height)
+                }.max() ?? 0
+                continuation.resume(returning: available && maxPixels >= 40_000_000)
+            }
+        }
+    }
 
     func bracketAvailable() async -> Bool {
         await withCheckedContinuation { continuation in
@@ -475,6 +510,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     }
                     settings = AVCapturePhotoBracketSettings(rawPixelFormatType: pixel, processedFormat: nil,
                                                              bracketedSettings: exposures)
+                } else if input == .proRAW, let pixel {
+                    settings = AVCapturePhotoSettings(rawPixelFormatType: pixel)
                 } else if let pixel {
                     let jpeg: [String: Any]? = self.output.availablePhotoCodecTypes.contains(.jpeg)
                         ? [AVVideoCodecKey: AVVideoCodecType.jpeg] : nil
@@ -485,8 +522,11 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     continuation.resume(throwing: FilmError.message("This lens provides neither RAW nor HEIC capture."))
                     return
                 }
-                settings.photoQualityPrioritization = input == .heic ? .quality : .speed
-                if input != .heic { settings.isAutoStillImageStabilizationEnabled = false }
+                settings.photoQualityPrioritization = input == .bayer ? .speed : .quality
+                if input == .proRAW, self.preferProRAW {
+                    settings.maxPhotoDimensions = self.output.maxPhotoDimensions
+                }
+                if input == .bayer { settings.isAutoStillImageStabilizationEnabled = false }
                 settings.flashMode = .off
                 if let connection = self.output.connection(with: .video) {
                     if connection.isVideoRotationAngleSupported(rotationAngle) {
@@ -549,12 +589,20 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
         if photo.isRawPhoto || input == .heic {
             processingError = error
             original = data
+            if input == .proRAW, let data {
+                preview = Self.thumbnail(data, zoom: info.digitalZoomFactor ?? 1)
+            }
             let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
             info.focalLength = exif?[kCGImagePropertyExifFocalLength as String] as? Double
             info.seconds = exif?[kCGImagePropertyExifExposureTime as String] as? Double ?? info.seconds
             info.aperture = exif?[kCGImagePropertyExifFNumber as String] as? Double ?? info.aperture
             info.iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? info.iso
             info.orientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
+            if let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] {
+                info.pixelWidth = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
+                info.pixelHeight = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
+            }
             if bracket > 0, photo.isRawPhoto, let data, error == nil {
                 let slot = photo.sequenceCount
                 var exposure = info
