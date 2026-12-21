@@ -8,4 +8,4 @@ destination=${1:a}
 cd ${0:a:h:h:h}
 xcrun --sdk macosx swiftc -swift-version 6 -O -o "$destination" \
     FilmCamera/FilmCore/Model.swift FilmCamera/FilmCore/Developer.swift \
-    FilmCamera/DNG/SceneDecoder.swift FilmCamera/LightTable/Library.swift Tools/render/Render.swift
+    FilmCamera/DNG/SceneDecoder.swift FilmCamera/Video/BayerVideo.swift FilmCamera/LightTable/Library.swift Tools/render/Render.swift

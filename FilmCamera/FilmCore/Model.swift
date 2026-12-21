@@ -123,11 +123,13 @@ enum Input: String, Codable, Sendable {
     case bayer = "Bayer RAW", proRAW = "Apple ProRAW", heic = "Processed HEIC", imported = "Imported DNG", chart = "Synthetic scene"
     case multiple = "Multiple exposure"
     case hdr = "HDR bracket"
+    case video = "Bayer video"
     var fileExtension: String {
         switch self {
         case .bayer, .proRAW, .imported: "dng"
         case .heic: "heic"
         case .chart, .multiple, .hdr: "json"
+        case .video: "mov"
         }
     }
 }
@@ -166,6 +168,7 @@ struct CaptureInfo: Codable, Sendable {
     var digitalZoomFactor: Double?
     var pixelWidth: Int?
     var pixelHeight: Int?
+    var duration: Double?
     var megapixels: Double? {
         guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else { return nil }
         return Double(pixelWidth) * Double(pixelHeight) / 1_000_000

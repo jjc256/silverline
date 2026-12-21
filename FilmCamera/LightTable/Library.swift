@@ -101,10 +101,46 @@ struct Frame: Codable, Identifiable, Sendable {
                     notice = "A frame record could not be read. Its original remains in the library."
                 }
             }
+            // A finished recording is recoverable even if the app exited before adoption.
+            if let pending = try? files.contentsOfDirectory(at: recordingDirectory, includingPropertiesForKeys: nil),
+               let stock = (try? Stock.load())?.first {
+                for folder in pending {
+                    if let recording = try? Recording.recover(in: folder) {
+                        do { try adoptVideo(recording, preview: nil, stock: stock) }
+                        catch { notice = "A recording remains on disk and could not be recovered." }
+                    } else if files.fileExists(atPath: folder.appending(path: "Original.mov").path) {
+                        notice = "An interrupted recording remains on disk."
+                    }
+                }
+            }
             frames.sort { $0.date > $1.date }
         } catch {
             notice = error.localizedDescription
         }
+    }
+
+    /// Movies are written here while recording, on the library's volume.
+    var recordingDirectory: URL { directory.appending(path: ".recording", directoryHint: .isDirectory) }
+
+    func prepareRecordingDirectory() throws -> URL {
+        try files.createDirectory(at: recordingDirectory, withIntermediateDirectories: true)
+        return recordingDirectory
+    }
+
+    /// Moves a finished recording into a new frame. Video develops at equivalent sampling by default.
+    @discardableResult
+    func adoptVideo(_ recording: Recording, preview: Data?, stock: Stock) throws -> Frame {
+        var frame = Frame(id: UUID(), date: Date(), stock: stock, seed: UInt32.random(in: .min ... .max),
+                          input: .video, capture: recording.info)
+        frame.settings.quality = .equivalent
+        let staging = recording.movie.deletingLastPathComponent()
+        try recording.persist()
+        try Self.persist(frame, at: staging.appending(path: "frame.json"))
+        if let preview { try? preview.write(to: staging.appending(path: "preview.jpg"), options: .atomic) }
+        // The movie and calibration move atomically together on the library volume.
+        try files.moveItem(at: staging, to: frame.folder(in: directory))
+        frames.insert(frame, at: 0)
+        return frame
     }
 
     static func defaultDirectory() -> URL {
@@ -140,7 +176,7 @@ struct Frame: Codable, Identifiable, Sendable {
     @discardableResult
     func combine(_ selected: [Frame], secondEV: Float, stock: Stock) throws -> Frame {
         guard selected.count == 2, selected[0].id != selected[1].id,
-              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr }) else {
+              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video }) else {
             throw FilmError.message("Choose two original photos for a multiple exposure.")
         }
         let recipe = MultipleExposure(layers: [
@@ -205,7 +241,10 @@ struct Frame: Codable, Identifiable, Sendable {
         let runID = compatibleReport?.id ?? UUID()
         let run = frame.run(runID, in: directory)
         do {
-            try checkStorage((frame.settings.scanSize ?? ScanSize.defaultSize(for: frame.input)).minimumFreeBytes)
+            let minimum = (frame.settings.scanSize ?? ScanSize.defaultSize(for: frame.input)).minimumFreeBytes
+            // The developed HEVC encoder targets 40 Mbps. Reserve room for the clip and working files.
+            let outputBytes = frame.input == .video ? Int64(max(0, frame.capture.duration ?? 0) * 5_000_000) : 0
+            try checkStorage(minimum + outputBytes)
             try files.createDirectory(at: run, withIntermediateDirectories: true)
             frame.runID = runID
             frame.state = .developing

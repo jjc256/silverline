@@ -22,6 +22,11 @@ struct Lens: Identifiable, Sendable {
     let opticalZoom: CGFloat
 }
 
+enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
+    case photo = "Photo", video = "Video"
+    var id: Self { self }
+}
+
 struct Shot: Sendable {
     let data: Data
     let preview: Data?
@@ -46,7 +51,7 @@ struct Shot: Sendable {
     }
 
     func setZoom(_ requested: CGFloat) async {
-        guard input != nil, (!busy || zooming), requested.isFinite else { return }
+        guard input != nil, (!busy || zooming), !recording, requested.isFinite else { return }
         zoom = min(maximumZoom, max(minimumZoom, requested))
         hardware.setMeterCrop(cropFactor)
         guard !isFront, !zooming else { return }
@@ -70,28 +75,34 @@ struct Shot: Sendable {
     var supportsBracket = false
     var supportsProRAW = false
     private(set) var preferProRAW = false
+    private(set) var mode = CaptureMode.photo
+    var supportsVideo = false
+    private(set) var recordingStarted: Date?
+    var recording: Bool { recordingStarted != nil }
     var meterReading: Int?
     private var captureRotation: AVCaptureDevice.RotationCoordinator?
     private var spotPoint = CGPoint(x: 0.5, y: 0.5)
 
     func configureMeter(manual: Bool) {
+        guard !recording else { return }
         hardware.setMeter(metering, point: spotPoint, enabled: !manual)
     }
 
     func aim(_ point: CGPoint, manual: Bool) {
-        guard !busy, !manual else { return }
+        guard !busy, !recording, !manual else { return }
         spotPoint = point
         hardware.focus(point)
         configureMeter(manual: manual)
     }
 
     func toggleExposureLock() {
-        guard !busy else { return }
+        guard !busy, !recording else { return }
         Task { exposureLocked = await hardware.setExposureLock(!exposureLocked) }
     }
 
     var canCapture: Bool {
         guard !busy, !zooming, let input else { return false }
+        if mode == .video { return input == .video }
         return input == .bayer || (input == .proRAW && preferProRAW) || fallbackAllowed
     }
 
@@ -109,11 +120,11 @@ struct Shot: Sendable {
     }
 
     func select(_ id: String, retainZoom: Bool = false) async {
-        guard !busy else { return }
+        guard !busy, !recording else { return }
         busy = true
         defer { busy = false }
         do {
-            input = try await hardware.configure(id: id, preferProRAW: preferProRAW)
+            input = try await hardware.configure(id: id, preferProRAW: preferProRAW, video: mode == .video)
             selected = id
             if !retainZoom { zoom = lenses.first { $0.id == id }?.opticalZoom ?? 1 }
             hardware.setMeterCrop(cropFactor)
@@ -121,20 +132,62 @@ struct Shot: Sendable {
                 AVCaptureDevice.RotationCoordinator(device: $0, previewLayer: nil)
             }
             exposureLocked = false
-            supportsProRAW = await hardware.proRAWAvailable()
+            let proRAW = await hardware.proRAWAvailable()
+            supportsProRAW = mode == .photo && proRAW
+            supportsVideo = hardware.videoAvailable(id: id)
             supportsBracket = await hardware.bracketAvailable()
             if !supportsBracket { bracket = 0 }
             // Choosing the selfie camera explicitly opts into its labeled processed capture when RAW is unavailable.
             fallbackAllowed = lenses.first(where: { $0.id == id })?.front == true
-            status = input == .bayer ? "Bayer RAW" : input == .proRAW && preferProRAW ? "Apple ProRAW · up to 48 MP" : "This lens and capture format do not expose Bayer RAW."
+            status = input == .video ? "Bayer video · 24 fps log" : input == .bayer ? "Bayer RAW" : input == .proRAW && preferProRAW ? "Apple ProRAW · up to 48 MP" : "This lens and capture format do not expose Bayer RAW."
         } catch {
             input = nil
             status = error.localizedDescription
         }
     }
 
+    func chooseMode(_ next: CaptureMode, requestMicrophone: Bool = true) async {
+        guard !busy, !recording, next != mode, !selected.isEmpty else { return }
+        if next == .video, requestMicrophone, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            busy = true
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+            busy = false
+        }
+        mode = next
+        if next == .video, isFront, let wide = rearLenses.first(where: { $0.name == "Wide" }) ?? rearLenses.first {
+            await select(wide.id)
+        } else {
+            await select(selected, retainZoom: true)
+        }
+    }
+
+    /// Starts a Bayer video recording into `folder`. Exposure and white balance lock until it stops.
+    func startRecording(in folder: URL) async throws {
+        guard mode == .video, input == .video, canCapture, let captureRotation else {
+            throw FilmError.message("Select a rear lens that provides Bayer video.")
+        }
+        busy = true
+        defer { busy = false }
+        let take = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: take, withIntermediateDirectories: true)
+        let movie = take.appending(path: "Original.mov")
+        try await hardware.startVideo(url: movie, rotation: captureRotation.videoRotationAngleForHorizonLevelCapture,
+                                      cropFactor: cropFactor, bias: bias)
+        recordingStarted = Date()
+    }
+
+    func stopRecording() async throws -> Recording {
+        guard recording, !busy else { throw FilmError.message("No recording is in progress.") }
+        busy = true
+        defer {
+            busy = false
+            recordingStarted = nil
+        }
+        return try await hardware.stopVideo()
+    }
+
     func chooseProRAW(_ enabled: Bool) async {
-        guard !busy, !selected.isEmpty else { return }
+        guard !busy, !recording, !selected.isEmpty else { return }
         preferProRAW = enabled
         await select(selected, retainZoom: true)
     }
@@ -157,7 +210,8 @@ struct Shot: Sendable {
     }
 }
 
-final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
+                            AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "silverline.capture", qos: .userInitiated)
     private let output = AVCapturePhotoOutput()
@@ -174,6 +228,21 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var device: AVCaptureDevice?
     private var pending: [Int64: PhotoReceiver] = [:]
     private var preferProRAW = false
+    // Video (configured on `queue`, frames handled on `videoQueue`).
+    private let rawVideo = AVCaptureVideoDataOutput()
+    private let audioData = AVCaptureAudioDataOutput()
+    private let videoQueue = DispatchQueue(label: "silverline.video", qos: .userInitiated)
+    private var videoMode = false
+    private var videoTarget: URL?
+    private var videoRotation: Double = 0
+    private var videoInfo = CaptureInfo()
+    private var videoWriter: BayerVideoWriter?
+    private var videoEncoder: BayerBinningEncoder?
+    private var videoRecipe: VideoRecipe?
+    private var videoError: (any Error)?
+    private var droppedFrames = 0
+    private var lateFrames = 0
+    private var videoRecipeRowBytes: Int?
 
     private func devices() -> [AVCaptureDevice] {
         let rear = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera,
@@ -222,11 +291,28 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    func configure(id: String, preferProRAW: Bool) async throws -> Input {
+    /// The camera's largest packed Bayer video format that runs at 24 fps.
+    static func bayerVideoFormat(_ camera: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        camera.formats.filter { format in
+            CMFormatDescriptionGetMediaSubType(format.formatDescription) == VideoLog.bayerPixelFormat
+                && format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= VideoLog.frameRate && $0.maxFrameRate >= VideoLog.frameRate }
+        }.max { a, b in
+            let x = CMVideoFormatDescriptionGetDimensions(a.formatDescription), y = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+            return Int(x.width) * Int(x.height) < Int(y.width) * Int(y.height)
+        }
+    }
+
+    func videoAvailable(id: String) -> Bool {
+        guard let camera = captureDevice(id: id), camera.position == .back else { return false }
+        return Self.bayerVideoFormat(camera) != nil
+    }
+
+    func configure(id: String, preferProRAW: Bool, video: Bool = false) async throws -> Input {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
-                    let format = try self.configureOnQueue(id: id, preferProRAW: preferProRAW)
+                    let format = video ? try self.configureVideoOnQueue(id: id)
+                        : try self.configureOnQueue(id: id, preferProRAW: preferProRAW)
                     continuation.resume(returning: format)
                 } catch { continuation.resume(throwing: error) }
             }
@@ -245,8 +331,11 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         session.beginConfiguration()
         do {
             defer { session.commitConfiguration() }
-            session.sessionPreset = .photo
             for oldInput in session.inputs { session.removeInput(oldInput) }
+            if session.outputs.contains(rawVideo) { session.removeOutput(rawVideo) }
+            if session.outputs.contains(audioData) { session.removeOutput(audioData) }
+            videoMode = false
+            session.sessionPreset = .photo
             guard session.canAddInput(input) else { throw FilmError.message("Could not open this lens.") }
             session.addInput(input)
             if !session.outputs.contains(output) {
@@ -281,6 +370,197 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             output.setPreparedPhotoSettingsArray([prepared], completionHandler: nil)
         }
         return bestFormat().0
+    }
+
+    private func configureVideoOnQueue(id: String) throws -> Input {
+        if session.isRunning { session.stopRunning() }
+        bins = []
+        reading = nil
+        correction = 0
+        guard let camera = captureDevice(id: id), camera.position == .back, let format = Self.bayerVideoFormat(camera) else {
+            throw FilmError.message("Bayer video uses the rear lenses.")
+        }
+        let input = try AVCaptureDeviceInput(device: camera)
+        session.beginConfiguration()
+        do {
+            defer { session.commitConfiguration() }
+            for oldInput in session.inputs { session.removeInput(oldInput) }
+            if session.outputs.contains(output) { session.removeOutput(output) }
+            if session.outputs.contains(meter) { session.removeOutput(meter) }
+            guard session.canAddInput(input) else { throw FilmError.message("Could not open this lens.") }
+            session.addInput(input)
+            try camera.lockForConfiguration()
+            camera.activeFormat = format
+            let frame = CMTime(value: 1, timescale: CMTimeScale(VideoLog.frameRate))
+            camera.activeVideoMinFrameDuration = frame
+            camera.activeVideoMaxFrameDuration = frame
+            camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1)
+            camera.unlockForConfiguration()
+            if !session.outputs.contains(rawVideo) {
+                guard session.canAddOutput(rawVideo) else { throw FilmError.message("Bayer video output is unavailable.") }
+                session.addOutput(rawVideo)
+                rawVideo.alwaysDiscardsLateVideoFrames = true
+                rawVideo.setSampleBufferDelegate(self, queue: videoQueue)
+            }
+            guard rawVideo.availableVideoPixelFormatTypes.contains(VideoLog.bayerPixelFormat) else {
+                throw FilmError.message("This lens does not deliver Bayer video frames.")
+            }
+            rawVideo.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: VideoLog.bayerPixelFormat]
+            // RAW buffers are never rotated; the recipe records the upright angle instead.
+            if let connection = rawVideo.connection(with: .video), connection.isVideoRotationAngleSupported(0) {
+                connection.videoRotationAngle = 0
+            }
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+               let microphone = AVCaptureDevice.default(for: .audio),
+               let audioInput = try? AVCaptureDeviceInput(device: microphone), session.canAddInput(audioInput) {
+                session.addInput(audioInput)
+                if !session.outputs.contains(audioData), session.canAddOutput(audioData) {
+                    session.addOutput(audioData)
+                    audioData.setSampleBufferDelegate(self, queue: videoQueue)
+                }
+            }
+            device = camera
+            videoMode = true
+        }
+        session.startRunning()
+        guard session.isRunning else { throw FilmError.message("The capture session did not start.") }
+        return .video
+    }
+
+    func startVideo(url: URL, rotation: CGFloat, cropFactor: CGFloat, bias: Float) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            queue.async {
+                guard self.videoMode, self.session.isRunning, let device = self.device else {
+                    continuation.resume(throwing: FilmError.message("Start the camera in video mode before recording."))
+                    return
+                }
+                // Lock exposure and white balance so every frame shares one sensor calibration.
+                guard (try? device.lockForConfiguration()) != nil else {
+                    continuation.resume(throwing: FilmError.message("Could not lock video exposure."))
+                    return
+                }
+                do {
+                    if device.isExposureModeSupported(.locked), device.exposureMode != .custom { device.exposureMode = .locked }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        let gains = device.deviceWhiteBalanceGains, limit = device.maxWhiteBalanceGain
+                        device.setWhiteBalanceModeLocked(with: .init(redGain: min(limit, max(1, gains.redGain)),
+                                                                     greenGain: min(limit, max(1, gains.greenGain)),
+                                                                     blueGain: min(limit, max(1, gains.blueGain))))
+                    }
+                    device.unlockForConfiguration()
+                }
+                let gains = device.deviceWhiteBalanceGains
+                var info = CaptureInfo(lens: device.localizedName, iso: Double(device.iso),
+                                       seconds: CMTimeGetSeconds(device.exposureDuration),
+                                       aperture: Double(device.lensAperture), focus: device.lensPosition,
+                                       whiteBalance: [gains.redGain, gains.greenGain, gains.blueGain],
+                                       device: Self.modelIdentifier(), bias: bias)
+                info.meteringMode = self.mode.rawValue
+                if cropFactor > 1 { info.digitalZoomFactor = Double(cropFactor) }
+                self.videoQueue.async {
+                    self.videoTarget = url
+                    self.videoRotation = Double(rotation)
+                    self.videoInfo = info
+                    self.videoWriter = nil
+                    self.videoRecipe = nil
+                    self.videoError = nil
+                    self.droppedFrames = 0
+                    self.lateFrames = 0
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    func stopVideo() async throws -> Recording {
+        let (writer, target, recipe, info, error, dropped) = await withCheckedContinuation { continuation in
+            videoQueue.async {
+                let result = (self.videoWriter, self.videoTarget, self.videoRecipe, self.videoInfo, self.videoError,
+                              self.droppedFrames + self.lateFrames)
+                self.videoTarget = nil
+                self.videoWriter = nil
+                continuation.resume(returning: result)
+            }
+        }
+        guard let writer, let target, var recipe else {
+            if let target { try? FileManager.default.removeItem(at: target) }
+            throw error ?? FilmError.message("The camera delivered no Bayer video frames.")
+        }
+        do {
+            try await writer.finish()
+        } catch {
+            // Preserve the file on disk in case the writer produced recoverable media.
+            throw error
+        }
+        recipe.frames = writer.frames
+        recipe.droppedFrames = dropped + (error == nil ? 0 : 1)
+        recipe.interruption = error?.localizedDescription
+        recipe.droppedAudioSamples = writer.droppedAudioSamples
+        if let first = writer.firstTime, let last = writer.lastTime {
+            recipe.duration = CMTimeSubtract(last, first).seconds + 1 / recipe.frameRate
+        }
+        recipe.hasAudio = writer.hasAudio
+        var finishedInfo = info
+        finishedInfo.duration = recipe.duration
+        finishedInfo.pixelWidth = recipe.width
+        finishedInfo.pixelHeight = recipe.height
+        let recording = Recording(movie: target, recipe: recipe, info: finishedInfo)
+        try recording.persist()
+        return recording
+    }
+
+    /// Runs on `videoQueue` for each packed Bayer frame.
+    private func recordRawFrame(_ sampleBuffer: CMSampleBuffer) {
+        guard let target = videoTarget, videoError == nil, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        do {
+            if videoWriter == nil {
+                guard CVPixelBufferGetPixelFormatType(pixels) == VideoLog.bayerPixelFormat else {
+                    throw FilmError.message("The camera did not deliver packed Bayer frames.")
+                }
+                let attachments = BayerAttachments(buffer: pixels)
+                let sensorWidth = CVPixelBufferGetWidth(pixels), sensorHeight = CVPixelBufferGetHeight(pixels)
+                let size = VideoRecipe.encodedSize(sensorWidth: sensorWidth, sensorHeight: sensorHeight)
+                let recipe = VideoRecipe(width: size.width, height: size.height, sensorWidth: sensorWidth, sensorHeight: sensorHeight,
+                                         bayerPattern: attachments.pattern, blackLevel: attachments.black,
+                                         whiteLevel: attachments.white, whiteBalanceRed: attachments.red,
+                                         whiteBalanceBlue: attachments.blue, whiteBalanceCCT: attachments.cct,
+                                         colorMatrix: attachments.matrix, gainFactor: attachments.gain,
+                                         rotation: videoRotation, frameRate: VideoLog.frameRate)
+                let audio = session.outputs.contains(audioData)
+                    ? audioData.recommendedAudioSettingsForAssetWriter(writingTo: VideoLog.fileType) as? [String: Any] : nil
+                videoRecipeRowBytes = CVPixelBufferGetBytesPerRow(pixels)
+                if videoEncoder == nil { videoEncoder = try BayerBinningEncoder() }
+                videoWriter = try BayerVideoWriter(url: target, width: size.width, height: size.height, audioSettings: audio)
+                videoRecipe = recipe
+                videoRecipe?.rawRowBytes = videoRecipeRowBytes
+            }
+            guard let writer = videoWriter, let encoder = videoEncoder, let recipe = videoRecipe else { return }
+            guard CVPixelBufferGetPixelFormatType(pixels) == VideoLog.bayerPixelFormat,
+                  CVPixelBufferGetWidth(pixels) == recipe.sensorWidth,
+                  CVPixelBufferGetHeight(pixels) == recipe.sensorHeight,
+                  CVPixelBufferGetBytesPerRow(pixels) >= recipe.sensorWidth * 3 / 2,
+                  CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else {
+                throw FilmError.message("The Bayer video format changed during recording.")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pixels) else {
+                throw FilmError.message("The Bayer video frame could not be read.")
+            }
+            let rowBytes = CVPixelBufferGetBytesPerRow(pixels), rows = CVPixelBufferGetHeight(pixels)
+            #if DEBUG
+            if writer.frames == 10, ProcessInfo.processInfo.environment["SILVERLINE_DUMP_RAW"] != nil {
+                try? Data(bytes: base, count: rowBytes * rows)
+                    .write(to: target.deletingLastPathComponent().appending(path: "raw-frame.bin"))
+            }
+            #endif
+            let accepted = try writer.appendVideo(at: time) { output in
+                try encoder.encode(raw: base, rowBytes: rowBytes, rows: rows, recipe: recipe, into: output)
+            }
+            if !accepted { lateFrames += 1 }
+        } catch {
+            videoError = error
+        }
     }
 
     private func bestFormat() -> (Input, OSType?) {
@@ -353,8 +633,20 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
+    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === rawVideo, videoTarget != nil { droppedFrames += 1 }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        if output === rawVideo {
+            recordRawFrame(sampleBuffer)
+            return
+        }
+        if output === audioData {
+            if videoTarget != nil { videoWriter?.appendAudio(sampleBuffer) }
+            return
+        }
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer),
               CVPixelBufferGetPlaneCount(pixels) >= 2 else { return }
         CVPixelBufferLockBaseAddress(pixels, .readOnly)

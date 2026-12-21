@@ -35,6 +35,14 @@ A captured frame stores the original and a stock snapshot in Application Support
 - On supported Bayer RAW lenses, choose **HDR** in auto exposure. One shutter press saves a single Light Table frame with three original DNGs. Development aligns the shorter and longer exposures to the middle exposure, normalizes them in linear light, and rejects inconsistent measurements caused by motion. All three DNGs are available to export.
 - In the Light Table menu, choose **Select frames**, select two original photos with the same orientation, and tap **Multiple exposure**. By default each shot contributes half its scene-linear exposure. **Create frame** copies both sources into a single frame you can develop with any stock.
 
+## Bayer video
+
+On the rear lenses, switch the capture control to **Video** and tap the red button to record. Silverline reads the sensor's 12-bit Bayer frames directly (4224×3024 on iPhone 17 Pro), averages each 2×2 quad into one RGB pixel, and records 2112×1188 at 24 fps as 10-bit log HEVC at about 60 Mb/s (the log encoding spans 16 stops; sensor dynamic range has not been measured), with sound when microphone access is allowed. Exposure and white balance stay locked for the take. The saved intermediate is binned, chroma-subsampled log video, with sensor calibration saved beside it as `video.json`: the black and white levels, the camera-to-XYZ matrix, the gain and the rotation. Recording stops after 10 minutes or when storage runs low, and it won't start with less than 1.5 GB free.
+
+A recording develops later, frame by frame, through the same film engine, at Equivalent quality with a 1920-pixel long side. Each frame gets fresh grain, and the automatic exposure balance measured on the first frame applies to the whole clip. The output is `film.mov` (HEVC with the original sound) plus scan and negative images of the first frame. On iPhone 17 Pro, development runs at about 0.15 s per frame, so a minute of video takes about 4 minutes.
+
+The packed layout was measured from real frames. The packing is MIPI-style: in each 3 bytes, the high bytes of two samples are followed by a byte holding their low nibbles. The decoder uses the buffer’s camera-to-XYZ matrix and GainFactor; the as-shot white balance factors are retained as metadata. ProRes RAW itself cannot be recorded to internal storage.
+
 ## Film stocks
 
 Start with **Daybreak 200** for general photos, then redevelop the same capture with another stock to compare.
@@ -59,6 +67,17 @@ xcodebuild -project FilmCamera.xcodeproj -scheme Silverline -sdk iphonesimulator
   -configuration Debug -derivedDataPath /tmp/silverline-build CODE_SIGNING_ALLOWED=NO build
 python3 Tests/simulator_smoke.py /tmp/silverline-build/Build/Products/Debug-iphonesimulator/Silverline.app
 ```
+
+The Bayer video check packs a synthetic sensor frame and encodes it through the video kernel. It checks the log round trip, highlight clipping, rotation, audio preservation, and rejection of incomplete inputs, then develops a short film:
+
+```sh
+xcrun --sdk macosx swiftc -swift-version 6 -O -parse-as-library -o /tmp/BayerVideoCheck \
+  FilmCamera/FilmCore/Model.swift FilmCamera/FilmCore/Developer.swift FilmCamera/DNG/SceneDecoder.swift \
+  FilmCamera/Video/BayerVideo.swift FilmCamera/LightTable/Library.swift Tests/BayerVideoCheck.swift
+/tmp/BayerVideoCheck FilmCamera/Resources
+```
+
+To test on the device, launch a Debug build with `--video-selftest` and `SILVERLINE_TEST_RUN=<id>`. The app captures a Bayer DNG reference, records 3 seconds into a fixture library and develops the video, optionally limited by `SILVERLINE_VIDEO_MAX_FRAMES`. It writes `video-selftest.json` with each step's result and saves the still as `reference.dng`.
 
 The smoke test runs real Metal development against the synthetic scene and checks the spectral band count, emulsion populations and workload. It checks neutral gray color and exposure, image and data exports, fixed-seed repeatability, halo direction under wavelength reversal, literal black-and-white development and recovery from a simulated interrupted manifest with a valid exposure checkpoint. Each test run uses a fixture library separate from the app's regular library.
 

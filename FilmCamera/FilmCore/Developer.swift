@@ -3,6 +3,7 @@ import CoreImage
 import Foundation
 import ImageIO
 import Metal
+@preconcurrency import AVFoundation
 import UniformTypeIdentifiers
 
 struct CrystalGrid {
@@ -60,7 +61,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 16
+    static let revision = 17
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>
@@ -102,12 +103,20 @@ actor Developer {
 
     func render(frame: Frame, directory: URL, run: URL, settings: Settings,
                 report: Report, sourceOverride: URL? = nil, progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Report {
+        if frame.input == .video {
+            var limit: Int?
+            #if DEBUG
+            limit = ProcessInfo.processInfo.environment["SILVERLINE_VIDEO_MAX_FRAMES"].flatMap(Int.init)
+            #endif
+            return try await renderVideo(frame: frame, directory: directory, run: run, settings: settings, report: report,
+                                         sourceOverride: sourceOverride, maxFrames: limit, progress: progress)
+        }
         var report = report
         let start = Date()
         let reportURL = run.appending(path: "report.json")
         let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
         do {
-            let (device, commands) = try initialize()
+            _ = try initialize()
             await progress(.init(stage: "Decoding sensor", tiles: 0, total: 1, tileHeight: 0, elapsed: 0))
             try Task.checkCancellation()
             let original = sourceOverride ?? frame.original(in: directory)
@@ -116,6 +125,59 @@ actor Developer {
             let scene = try SceneDecoder.frame(SceneDecoder.image(url: original, input: frame.input, maxLongSide: CGFloat(size.rawValue),
                                                                  rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),
                                                maxLongSide: CGFloat(size.rawValue), zoom: frame.capture.digitalZoomFactor ?? 1)
+            let developed = try await develop(scene: scene, frame: frame, seed: frame.seed, settings: settings,
+                                              tables: FilmTables(stock: frame.stock, settings: settings),
+                                              balanceOverride: nil, run: run, report: &report, checkpoints: true,
+                                              context: context, start: start, progress: progress)
+            let scan = developed.scan, negative = developed.negative
+            let width = developed.width, height = developed.height
+            let dyeURL = run.appending(path: "dye.bin")
+            try Task.checkCancellation()
+            let metadata = Self.exportMetadata(for: frame, source: original)
+            try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata)
+            try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
+            try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata)
+            try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata)
+            try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
+                                      capture: frame.capture, input: frame.input, engine: Self.revision),
+                               to: run.appending(path: "recipe.json"))
+            try Self.writeReport(report, to: reportURL)
+            try? FileManager.default.removeItem(at: dyeURL)
+            return report
+        } catch {
+            report.error = error.localizedDescription
+            try? Self.writeReport(report, to: reportURL)
+            throw error
+        }
+    }
+
+    struct Developed {
+        let scan, negative: any MTLBuffer
+        let width, height: Int
+    }
+
+    /// Precomputed stock tables shared by every frame developed with one stock and bath.
+    struct FilmTables {
+        let spectrum: SpectralFilm
+        let calibration: ScanCalibration
+        let coverage: [Float]
+
+        init(stock: Stock, settings: Settings) {
+            spectrum = SpectralFilm(stock: stock)
+            calibration = ScanCalibration(stock: stock, spectrum: spectrum)
+            coverage = EmulsionPopulation.expectedCoverage(stock: stock, settings: settings)
+        }
+    }
+
+    /// Runs the emulsion, development and scan kernels on one scene-linear image.
+    /// Stills keep checkpoints and per-stage report writes; video frames skip them.
+    func develop(scene: CIImage, frame: Frame, seed: UInt32, settings: Settings, tables: FilmTables,
+                 balanceOverride: Float?, run: URL, report: inout Report, checkpoints: Bool,
+                 context: CIContext, start: Date,
+                 progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Developed {
+        let (device, commands) = try initialize()
+        let reportURL = run.appending(path: "report.json")
+        do {
             let width = Int(scene.extent.width)
             let height = Int(scene.extent.height)
             guard width > 1, height > 1 else { throw FilmError.message("The frame is too small.") }
@@ -164,7 +226,9 @@ actor Developer {
             report.outOfGamutPixels = outside
             report.nonFinitePixels = nonFinite
             var balance: Float = 0
-            if frame.input != .chart, settings.autoBalance ?? true {
+            if let balanceOverride {
+                balance = balanceOverride
+            } else if frame.input != .chart, settings.autoBalance ?? true {
                 var luminance: [Float] = []
                 let strideSize = max(1, min(width, height) / 55)
                 for y in stride(from: height / 8, to: height - height / 8, by: strideSize) {
@@ -180,17 +244,19 @@ actor Developer {
                 balance = SceneBalance.correction(for: luminance, maximumBrightening: frame.input == .proRAW ? 4 : 1.65)
             }
             report.automaticBalanceEV = balance
-            report.stages["Decoding sensor"] = Date().timeIntervalSince(start)
-            let preview = SceneDecoder.frame(scene, maxLongSide: 960)
-            if let jpeg = context.jpegRepresentation(of: preview, colorSpace: SceneDecoder.display) {
-                try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
+            if checkpoints {
+                report.stages["Decoding sensor"] = Date().timeIntervalSince(start)
+                let preview = SceneDecoder.frame(scene, maxLongSide: 960)
+                if let jpeg = context.jpegRepresentation(of: preview, colorSpace: SceneDecoder.display) {
+                    try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
+                }
             }
             let stock = frame.stock
             func vector(_ values: [Float]) -> SIMD4<Float> { [values[0], values[1], values[2], 0] }
             // Sensor ISO is recorded in the recipe. Its gain is already reflected in decoded scene values.
             let scale = exp2(settings.push)
-            let spectrum = SpectralFilm(stock: stock)
-            let calibration = ScanCalibration(stock: stock, spectrum: spectrum)
+            let spectrum = tables.spectrum
+            let calibration = tables.calibration
             let correction = calibration.colorCorrection
             let scanChroma = stock.scanChroma ?? []
             func column(_ value: SIMD3<Float>) -> SIMD4<Float> { [value.x, value.y, value.z, 0] }
@@ -203,7 +269,7 @@ actor Developer {
                 }
             }
             let bandBuffer = try table(spectrum.bands)
-            let coverageBuffer = try table(EmulsionPopulation.expectedCoverage(stock: stock, settings: settings))
+            let coverageBuffer = try table(tables.coverage)
             report.spectralBands = spectrum.bands.count
             report.emulsionPopulationCount = stock.silver ? 2 : 6
             let rendering = stock.rendering ?? .standard
@@ -213,7 +279,7 @@ actor Developer {
             let cells = UInt64(pixels) * (stock.silver ? 1 : 3)
             report.crystalEvaluations = settings.quality == .literal ? stock.crystals : min(stock.crystals, cells * 64)
             var uniforms = Uniforms(
-                geometry: [UInt32(width), UInt32(height), frame.seed, 0],
+                geometry: [UInt32(width), UInt32(height), seed, 0],
                 flags: [0, stock.reverse ? 1 : 0, stock.silver ? 1 : 0, settings.quality == .literal ? 1 : 0],
                 population: [UInt32(stock.crystals / cells), UInt32(stock.crystals % cells), UInt32(max(width, height)), 0],
                 transport: [stock.baseMicrons, stock.index, stock.backing, scale],
@@ -302,12 +368,14 @@ actor Developer {
                         destination.contents().advanced(by: outputPixel * bytes)
                             .copyMemory(from: source.contents().advanced(by: cropPixel * bytes), byteCount: rows * width * bytes)
                     }
-                    try Self.writeReport(report, to: reportURL)
+                    if checkpoints { try Self.writeReport(report, to: reportURL) }
                 }
                 // Store the full exposure for the microscope; stripe-local intermediates
                 // are discarded and a paused full-resolution run restarts safely.
-                try Data(bytesNoCopy: exposed.contents(), count: exposed.length, deallocator: .none)
-                    .write(to: exposureURL, options: .atomic)
+                if checkpoints {
+                    try Data(bytesNoCopy: exposed.contents(), count: exposed.length, deallocator: .none)
+                        .write(to: exposureURL, options: .atomic)
+                }
             } else {
                 let stages: [(kernel: String, title: String, buffers: [any MTLBuffer],
                               checkpoint: (URL, any MTLBuffer)?)] = [
@@ -326,7 +394,7 @@ actor Developer {
                     data.copyBytes(to: buffer.contents().assumingMemoryBound(to: UInt8.self), count: data.count)
                     return true
                 }
-                let hasExposure = restore(exposureURL, into: exposed)
+                let hasExposure = checkpoints && restore(exposureURL, into: exposed)
                 let hasDye = hasExposure && restore(dyeURL, into: scratch)
 
                 for (index, stage) in stages.enumerated() {
@@ -361,30 +429,19 @@ actor Developer {
                         if let error = command.error { throw error }
                         done += 1
                     }
-                    if let (checkpoint, output) = stage.checkpoint {
+                    if checkpoints, let (checkpoint, output) = stage.checkpoint {
                         try Data(bytesNoCopy: output.contents(), count: output.length, deallocator: .none)
                             .write(to: checkpoint, options: .atomic)
                     }
-                    report.stages[stage.title] = Date().timeIntervalSince(stageStart)
-                    try Self.writeReport(report, to: reportURL)
+                    if checkpoints {
+                        report.stages[stage.title] = Date().timeIntervalSince(stageStart)
+                        try Self.writeReport(report, to: reportURL)
+                    } else {
+                        report.stages[stage.title, default: 0] += Date().timeIntervalSince(stageStart)
+                    }
                 }
             }
-            try Task.checkCancellation()
-            let metadata = Self.exportMetadata(for: frame, source: original)
-            try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata)
-            try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
-            try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata)
-            try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata)
-            try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
-                                      capture: frame.capture, input: frame.input, engine: Self.revision),
-                               to: run.appending(path: "recipe.json"))
-            try Self.writeReport(report, to: reportURL)
-            try? FileManager.default.removeItem(at: dyeURL)
-            return report
-        } catch {
-            report.error = error.localizedDescription
-            try? Self.writeReport(report, to: reportURL)
-            throw error
+            return Developed(scan: scan, negative: negative, width: width, height: height)
         }
     }
 
@@ -502,4 +559,232 @@ actor Developer {
 enum DevelopmentPause: LocalizedError {
     case hot
     var errorDescription: String? { "Development paused because the device is too warm." }
+}
+
+// MARK: - Video
+
+extension Developer {
+    /// Develops each frame of a binned Bayer log clip through the emulsion model and
+    /// writes an HEVC film with the original audio. Grain is reseeded per frame;
+    /// the automatic balance is measured once so exposure does not flicker.
+    func renderVideo(frame: Frame, directory: URL, run: URL, settings: Settings, report: Report,
+                     sourceOverride: URL? = nil, maxFrames: Int? = nil,
+                     progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Report {
+        var report = report
+        let start = Date()
+        let reportURL = run.appending(path: "report.json")
+        let movieURL = run.appending(path: "film.mov")
+        let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
+        var film: FilmMovieWriter?
+        do {
+            _ = try initialize()
+            let original = sourceOverride ?? frame.original(in: directory)
+            let recipe = try VideoRecipe.load(beside: original)
+            let asset = AVURLAsset(url: original)
+            guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+                throw FilmError.message("The original video has no picture track.")
+            }
+            let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
+            let audioFormat = try await audioTrack?.load(.formatDescriptions).first
+            let reader = try AVAssetReader(asset: asset)
+            let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: VideoLog.pixelFormat
+            ])
+            videoOutput.alwaysCopiesSampleData = false
+            guard reader.canAdd(videoOutput) else { throw FilmError.message("The original video cannot be read.") }
+            reader.add(videoOutput)
+            var audioOutput: AVAssetReaderTrackOutput?
+            if let audioTrack {
+                let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
+                guard reader.canAdd(output) else { throw FilmError.message("The original audio cannot be read.") }
+                reader.add(output)
+                audioOutput = output
+            }
+            guard reader.startReading() else {
+                throw reader.error ?? FilmError.message("The original video cannot be read.")
+            }
+            let total = max(1, min(maxFrames ?? Int.max, recipe.frames > 0 ? recipe.frames : Int.max))
+            let tables = FilmTables(stock: frame.stock, settings: settings)
+            var balance: Float? = settings.autoBalance == false ? 0 : nil
+            var lastTime = CMTime.zero
+            var frameDuration = CMTime(value: 1, timescale: CMTimeScale(VideoLog.frameRate))
+            try? FileManager.default.removeItem(at: movieURL)
+
+            var index = 0
+            while index < total, let sample = videoOutput.copyNextSampleBuffer() {
+                try Task.checkCancellation()
+                guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+                let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                let duration = CMSampleBufferGetDuration(sample)
+                if duration.isNumeric, duration.seconds > 0 { frameDuration = duration }
+                lastTime = time
+                await progress(.init(stage: "Developing frame \(index + 1) of \(total)", tiles: index, total: total,
+                                     tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
+                var scene = try LogVideoDecoder.scene(pixels, recipe: recipe, zoom: frame.capture.digitalZoomFactor ?? 1,
+                                                      maxLongSide: 1920)
+                scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
+                let seed = index == 0 ? frame.seed : CrystalGrid.hash(frame.seed ^ (UInt32(truncatingIfNeeded: index) &* 0x9e37_79b9))
+                let developed = try await develop(scene: scene, frame: frame, seed: seed, settings: settings, tables: tables,
+                                                  balanceOverride: balance, run: run, report: &report, checkpoints: false,
+                                                  context: context, start: start, progress: { _ in })
+                if balance == nil { balance = report.automaticBalanceEV ?? 0 }
+                if index == 0 {
+                    let metadata = Self.exportMetadata(for: frame, source: original)
+                    try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .heic,
+                                    to: run.appending(path: "scan.heic"), metadata: metadata)
+                    try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .jpeg,
+                                    to: run.appending(path: "scan.jpg"), metadata: metadata)
+                    try Self.encode(developed.negative, width: developed.width, height: developed.height, type: .jpeg,
+                                    to: run.appending(path: "negative.jpg"), metadata: metadata)
+                    if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(scene, maxLongSide: 960) , colorSpace: SceneDecoder.display) {
+                        try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
+                    }
+                    film = try FilmMovieWriter(url: movieURL, width: developed.width, height: developed.height,
+                                               frameRate: recipe.frameRate, audioFormat: audioFormat,
+                                               audioSource: audioOutput, start: time)
+                }
+                guard let film else { throw FilmError.message("The developed film could not be written.") }
+                // The scan buffer is not touched again by the actor until the next frame is developed.
+                nonisolated(unsafe) let scan = developed.scan
+                try await film.append(scan, width: developed.width, height: developed.height, at: time)
+                index += 1
+            }
+            guard reader.status != .failed else {
+                throw reader.error ?? FilmError.message("The original video stopped decoding.")
+            }
+            guard index > 0, let film else { throw FilmError.message("The original video contains no frames.") }
+            if recipe.frames > 0, index != total {
+                throw FilmError.message("The original video ended early (\(index) of \(total) frames).")
+            }
+            try await film.finish(at: CMTimeAdd(lastTime, frameDuration))
+            guard reader.status != .failed else {
+                throw reader.error ?? FilmError.message("The original audio stopped decoding.")
+            }
+            reader.cancelReading()
+            report.stages["Frames developed"] = Double(index)
+            report.stages["Total seconds"] = Date().timeIntervalSince(start)
+            try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
+                                      capture: frame.capture, input: frame.input, engine: Self.revision),
+                               to: run.appending(path: "recipe.json"))
+            try Self.writeReport(report, to: reportURL)
+            return report
+        } catch {
+            film?.cancel()
+            report.error = error.localizedDescription
+            try? Self.writeReport(report, to: reportURL)
+            throw error
+        }
+    }
+}
+
+/// Writes developed frames to HEVC and interleaves the original audio by passthrough.
+final class FilmMovieWriter: @unchecked Sendable {
+    private let writer: AVAssetWriter
+    private let video: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let audio: AVAssetWriterInput?
+    private let audioSource: AVAssetReaderTrackOutput?
+    private var pendingAudio: CMSampleBuffer?
+    private var audioDone: Bool
+
+    init(url: URL, width: Int, height: Int, frameRate: Double, audioFormat: CMFormatDescription?,
+         audioSource: AVAssetReaderTrackOutput?, start: CMTime) throws {
+        writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 40_000_000,
+                                              AVVideoExpectedSourceFrameRateKey: frameRate],
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]
+        ])
+        video.expectsMediaDataInRealTime = false
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ])
+        guard writer.canAdd(video) else { throw FilmError.message("The film encoder is unavailable.") }
+        writer.add(video)
+        var audio: AVAssetWriterInput?
+        if let audioFormat, audioSource != nil {
+            let passthrough = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormat)
+            passthrough.expectsMediaDataInRealTime = false
+            guard writer.canAdd(passthrough) else { throw FilmError.message("The original audio cannot be exported.") }
+            writer.add(passthrough)
+            audio = passthrough
+        }
+        self.audio = audio
+        self.audioSource = audio == nil ? nil : audioSource
+        audioDone = audio == nil
+        guard writer.startWriting() else { throw writer.error ?? FilmError.message("The developed film could not be started.") }
+        writer.startSession(atSourceTime: start)
+    }
+
+    private func waitUntilReady(_ input: AVAssetWriterInput) async throws {
+        while !input.isReadyForMoreMediaData {
+            if writer.status == .failed { throw writer.error ?? FilmError.message("The developed film could not be written.") }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    /// Appends original audio that starts before the given time.
+    private func appendAudio(through limit: CMTime) async throws {
+        guard let audio, let audioSource, !audioDone else { return }
+        while true {
+            if pendingAudio == nil { pendingAudio = audioSource.copyNextSampleBuffer() }
+            guard let sample = pendingAudio else { audioDone = true; return }
+            guard CMSampleBufferGetPresentationTimeStamp(sample) < limit else { return }
+            try await waitUntilReady(audio)
+            guard audio.append(sample) else {
+                throw writer.error ?? FilmError.message("A developed audio sample could not be written.")
+            }
+            pendingAudio = nil
+        }
+    }
+
+    func append(_ scan: any MTLBuffer, width: Int, height: Int, at time: CMTime) async throws {
+        try await waitUntilReady(video)
+        guard let pool = adaptor.pixelBufferPool else { throw FilmError.message("The developed film could not be written.") }
+        var target: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess, let target else {
+            throw FilmError.message("There is insufficient memory to write the developed film.")
+        }
+        Self.copyBGRA(from: scan, width: width, height: height, to: target)
+        guard adaptor.append(target, withPresentationTime: time) else {
+            throw writer.error ?? FilmError.message("A developed frame could not be written.")
+        }
+        try await appendAudio(through: time)
+    }
+
+    func finish(at end: CMTime) async throws {
+        try await appendAudio(through: end)
+        video.markAsFinished()
+        audio?.markAsFinished()
+        writer.endSession(atSourceTime: end)
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw writer.error ?? FilmError.message("The developed film could not be finished.")
+        }
+    }
+
+    func cancel() { if writer.status == .writing { writer.cancelWriting() } }
+
+    /// The scan buffer is RGBX bytes in sRGB; the encoder takes BGRA.
+    private static func copyBGRA(from scan: any MTLBuffer, width: Int, height: Int, to target: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(target, [])
+        defer { CVPixelBufferUnlockBaseAddress(target, []) }
+        guard let base = CVPixelBufferGetBaseAddress(target) else { return }
+        let row = CVPixelBufferGetBytesPerRow(target)
+        let source = scan.contents().assumingMemoryBound(to: UInt32.self)
+        for y in 0..<height {
+            let line = (base + y * row).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<width {
+                let rgba = source[y * width + x]
+                line[x] = ((rgba & 0xff) << 16) | (rgba & 0xff00) | ((rgba >> 16) & 0xff) | 0xff00_0000
+            }
+        }
+    }
 }

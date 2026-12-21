@@ -36,6 +36,11 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
     private func runFixture() async {
         #if DEBUG
+        if CommandLine.arguments.contains("--video-selftest"),
+           ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil {
+            await VideoSelfTest(library: library, camera: camera, stocks: stocks).run()
+            return
+        }
         let arguments = CommandLine.arguments
         guard arguments.contains("--develop-test-frame"),
               ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil else { return }
@@ -78,7 +83,9 @@ private struct Workbench: View {
     let library: Library
     let camera: Camera
     let stocks: [Stock]
+    @Environment(\.scenePhase) private var scenePhase
     @State private var importing = false
+    @State private var recordingTransition = false
     @State private var showingManual = false
     @State private var manual = false
     @State private var iso: Float = 100
@@ -98,6 +105,7 @@ private struct Workbench: View {
                 HStack {
                     tab("Camera", icon: "camera.aperture", selected: !table) { table = false }
                     tab("Light table", icon: "square.grid.2x2", selected: table) { table = true }
+                        .disabled(camera.recording || camera.busy || recordingTransition)
                 }
                 .padding(.vertical, 10)
                 .background(panel)
@@ -136,6 +144,7 @@ private struct Workbench: View {
     }
 
     private func applyManual() {
+        guard !camera.recording else { return }
         camera.configureMeter(manual: manual)
         camera.exposureLocked = false
         if manual {
@@ -200,7 +209,50 @@ private struct Workbench: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func toggleRecording() {
+        guard !recordingTransition, !camera.busy, camera.recording || camera.canCapture else { return }
+        recordingTransition = true
+        Task {
+            let background = camera.recording ? UIApplication.shared.beginBackgroundTask(withName: "Finish recording") : .invalid
+            defer {
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+                recordingTransition = false
+            }
+            do {
+                if camera.recording {
+                    let recording = try await camera.stopRecording()
+                    applyManual()
+                    guard let stock = stocks.first else { throw FilmError.message("The stock library could not be loaded.") }
+                    let preview = await LogVideoDecoder.poster(movie: recording.movie, recipe: recording.recipe,
+                                                               zoom: recording.info.digitalZoomFactor ?? 1)
+                    try library.adoptVideo(recording, preview: preview, stock: stock)
+                    if let interruption = recording.recipe.interruption {
+                        library.notice = "Recording preserved before interruption: \(interruption)"
+                    } else if recording.recipe.droppedFrames > 0 || (recording.recipe.droppedAudioSamples ?? 0) > 0 {
+                        library.notice = "Recording dropped \(recording.recipe.droppedFrames) video frames and \(recording.recipe.droppedAudioSamples ?? 0) audio samples."
+                    }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                } else {
+                    try library.checkStorage(Self.recordingReserve)
+                    try await camera.startRecording(in: library.prepareRecordingDirectory())
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            } catch {
+                if !camera.recording { applyManual() }
+                library.notice = error.localizedDescription
+            }
+        }
+    }
+
+    /// Recording stops before the volume drops below this, and never starts without it.
+    private static let recordingReserve: Int64 = 1_500_000_000
+    private static let maximumRecordingSeconds: TimeInterval = 600
+
     private func takePhoto() {
+        if camera.mode == .video {
+            toggleRecording()
+            return
+        }
         guard camera.canCapture else { return }
         Task {
             do {
@@ -270,7 +322,7 @@ private struct Workbench: View {
                     @unknown default: break
                     }
                 }
-                .disabled(camera.busy)
+                .disabled(camera.busy || camera.recording)
             }
         }
         .frame(maxWidth: .infinity)
@@ -300,17 +352,37 @@ private struct Workbench: View {
             if camera.input != nil { applyManual() }
             while !Task.isCancelled {
                 await camera.refreshHistogram()
+                if let started = camera.recordingStarted, !camera.busy {
+                    let free = (try? library.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                        .volumeAvailableCapacityForImportantUsage ?? .max
+                    if Date().timeIntervalSince(started) >= Self.maximumRecordingSeconds || free < Self.recordingReserve / 3 {
+                        toggleRecording()
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(450))
             }
         }
-        .onDisappear { camera.hardware.stop() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background, camera.recording { toggleRecording() }
+        }
+        .onDisappear {
+            if camera.recording { toggleRecording() }
+            else { camera.hardware.stop() }
+        }
     }
 
     private var cameraHeading: some View {
         HStack(alignment: .center) {
             Text("Silverline").font(.headline)
             Spacer()
-            if let input = camera.input {
+            if let started = camera.recordingStarted {
+                TimelineView(.periodic(from: started, by: 1)) { context in
+                    let seconds = Int(context.date.timeIntervalSince(started))
+                    Label(String(format: "%d:%02d", seconds / 60, seconds % 60), systemImage: "record.circle")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+            } else if let input = camera.input {
                 Text(input.rawValue).font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -319,13 +391,15 @@ private struct Workbench: View {
 
     private func viewfinder(landscape: Bool) -> some View {
         GeometryReader { geometry in
-            let aspect: CGFloat = landscape ? 1.5 : 2 / 3
+            let ratio: CGFloat = camera.mode == .video ? 16 / 9 : 1.5
+            let aspect = landscape ? ratio : 1 / ratio
             let width = min(geometry.size.width, geometry.size.height * aspect)
             let height = width / aspect
             ZStack {
                 Color.black
                 if camera.input != nil {
-                    Finder(hardware: camera.hardware, lensID: camera.selected, captureEnabled: camera.canCapture && !showingManual,
+                    Finder(hardware: camera.hardware, lensID: camera.selected,
+                           captureEnabled: (camera.canCapture || camera.recording) && !camera.busy && !recordingTransition && !showingManual,
                            zoom: camera.zoom, cropFactor: camera.cropFactor,
                            changeZoom: changeZoom, shutter: takePhoto,
                            meter: { camera.aim($0, manual: manual) },
@@ -351,12 +425,17 @@ private struct Workbench: View {
             if camera.input != nil {
                 zoomControls
                 HStack(alignment: .center) {
+                    if camera.mode == .video {
+                        Text(camera.recording ? "Exposure and white balance locked" : "1080p class · 24 fps · 10-bit log")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else {
                     VStack(alignment: .leading, spacing: 4) {
                         Histogram(values: camera.histogram).frame(width: 86, height: 23)
                         Text("Histogram").font(.caption2).foregroundStyle(.secondary)
                         if !manual && camera.metering == .spot, let reading = camera.meterReading {
                             Text("Spot · \(reading)% luma").font(.caption2.monospacedDigit())
                         }
+                    }
                     }
                     Spacer()
                     if camera.exposureLocked {
@@ -368,13 +447,14 @@ private struct Workbench: View {
                     Button(manual ? "M" : "Auto") {
                         showingManual = true
                     }
+                    .disabled(camera.recording || camera.busy || recordingTransition)
                     .font(.caption)
                     .accessibilityLabel("Manual camera controls")
                     Text("EV").font(.caption)
                     Slider(value: Binding(get: { camera.bias }, set: {
                         camera.bias = $0
                         camera.hardware.exposure($0)
-                    }), in: -2...2, step: 1 / 3).accessibilityLabel("Exposure compensation").disabled(manual || camera.exposureLocked)
+                    }), in: -2...2, step: 1 / 3).accessibilityLabel("Exposure compensation").disabled(manual || camera.exposureLocked || camera.recording || camera.busy || recordingTransition)
                     Text(camera.bias.formatted(.number.precision(.fractionLength(1))))
                         .font(.caption.monospacedDigit()).frame(width: 38)
                 }
@@ -388,6 +468,7 @@ private struct Workbench: View {
                         } label: {
                             Label(camera.metering.rawValue, systemImage: camera.metering.icon)
                         }
+                        .disabled(camera.busy || camera.recording || recordingTransition)
                         .accessibilityLabel("Metering")
                         .accessibilityValue(camera.metering.rawValue)
                         Button {
@@ -395,10 +476,11 @@ private struct Workbench: View {
                         } label: {
                             Image(systemName: camera.exposureLocked ? "lock.fill" : "lock.open")
                         }
+                        .disabled(camera.busy || camera.recording || recordingTransition)
                         .accessibilityLabel(camera.exposureLocked ? "Unlock exposure" : "Lock exposure")
                         .foregroundStyle(camera.exposureLocked ? amber : paper)
                         Spacer(minLength: 0)
-                        if camera.supportsBracket {
+                        if camera.supportsBracket && camera.mode == .photo {
                             Menu {
                                 Picker("Exposure bracketing", selection: Binding(get: { camera.bracket }, set: { camera.bracket = $0 })) {
                                     Text("Off").tag(Float(0))
@@ -424,9 +506,24 @@ private struct Workbench: View {
                     .buttonStyle(.bordered)
                 Text(camera.status).font(.caption).multilineTextAlignment(.center)
             }
+            if camera.supportsVideo || camera.mode == .video {
+                Picker("Capture mode", selection: Binding(get: { camera.mode }, set: { next in
+                    Task {
+                        await camera.chooseMode(next)
+                        applyManual()
+                    }
+                })) {
+                    ForEach(CaptureMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 22)
+                .disabled(camera.busy || camera.recording)
+            }
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    if camera.supportsProRAW {
+                    if camera.mode == .video {
+                        Text("Bayer video")
+                    } else if camera.supportsProRAW {
                         Menu {
                             Button("Bayer RAW · 12 MP") {
                                 Task { await camera.chooseProRAW(false); applyManual() }
@@ -447,7 +544,12 @@ private struct Workbench: View {
                     TimelineView(.periodic(from: .now, by: 10)) { _ in
                         let value = try? library.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                         if let bytes = value?.volumeAvailableCapacityForImportantUsage {
-                            Text("≈\(max(0, bytes / (camera.input == .proRAW ? 90_000_000 : 35_000_000))) frames").foregroundStyle(.secondary)
+                            if camera.mode == .video {
+                                // About 60 Mb/s of 10-bit log plus audio.
+                                Text("≈\(max(0, (bytes - Self.recordingReserve) / 460_000_000)) min").foregroundStyle(.secondary)
+                            } else {
+                                Text("≈\(max(0, bytes / (camera.input == .proRAW ? 90_000_000 : 35_000_000))) frames").foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -456,20 +558,28 @@ private struct Workbench: View {
                 Button(action: takePhoto) {
                     ZStack {
                         Circle().strokeBorder(paper, lineWidth: 2).frame(width: 66, height: 66)
-                        Circle().fill(paper).frame(width: 54, height: 54)
-                        if camera.busy { ProgressView().tint(ink) }
+                        if camera.mode == .video {
+                            RoundedRectangle(cornerRadius: camera.recording ? 6 : 27)
+                                .fill(Color.red)
+                                .frame(width: camera.recording ? 28 : 54, height: camera.recording ? 28 : 54)
+                                .animation(.easeInOut(duration: 0.18), value: camera.recording)
+                        } else {
+                            Circle().fill(paper).frame(width: 54, height: 54)
+                        }
+                        if camera.busy { ProgressView().tint(camera.mode == .video ? paper : ink) }
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(!camera.canCapture)
-                .accessibilityLabel(!manual && camera.bracket > 0 ? "Take one HDR photo" : "Take photo")
+                .disabled(!(camera.canCapture || camera.recording) || camera.busy || recordingTransition)
+                .accessibilityLabel(camera.mode == .video ? (camera.recording ? "Stop recording" : "Start recording")
+                                    : !manual && camera.bracket > 0 ? "Take one HDR photo" : "Take photo")
                 Group {
                     if let lens = alternateCamera {
                         Button { switchLens(to: lens) } label: {
                             Image(systemName: "camera.rotate").font(.title2)
                         }
                         .accessibilityLabel(lens.front ? "Switch to selfie camera" : "Switch to rear camera")
-                        .disabled(camera.busy)
+                        .disabled(camera.busy || camera.recording || camera.mode == .video)
                     } else {
                         Text("\(library.frames.count) saved").font(.caption)
                     }
@@ -722,7 +832,7 @@ private struct LightTable: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selection.isEmpty)
-                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr }) {
+                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video }) {
                     Button("Multiple exposure", systemImage: "square.on.square") {
                         secondEV = 0
                         showCombine = true
@@ -807,6 +917,8 @@ private struct LightTable: View {
             Text(frame.state.rawValue).foregroundStyle(.secondary)
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
+            } else if frame.input == .video {
+                Label("Video · \((frame.capture.duration ?? 0).formatted(.number.precision(.fractionLength(1)))) s", systemImage: "video")
             } else if let ev = frame.capture.bracketEV {
                 Text("Bracket · \(ev.formatted(.number.sign(strategy: .always()).precision(.fractionLength(0...1)))) EV")
             } else if frame.input != .multiple {
@@ -1001,7 +1113,9 @@ private struct FrameView: View {
                     }
                     Text(frame.state.rawValue).font(.subheadline).foregroundStyle(.secondary)
                     if let error = frame.error { Text(error).foregroundStyle(.secondary) }
-                    if let runID = frame.finishedID {
+                    if let runID = frame.finishedID, frame.input == .video {
+                        videoResult(frame, run: frame.run(runID, in: library.directory))
+                    } else if let runID = frame.finishedID {
                         result(frame, run: frame.run(runID, in: library.directory))
                     } else {
                         FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"),
@@ -1017,7 +1131,9 @@ private struct FrameView: View {
                     if library.active != id && frame.state != .queued {
                         controls(frame)
                     }
-                    Text(frame.input.rawValue + (frame.capture.megapixels.map { " · " + $0.formatted(.number.precision(.fractionLength(1))) + " MP" } ?? ""))
+                    Text(frame.input.rawValue + (frame.input == .video
+                        ? " · \((frame.capture.duration ?? 0).formatted(.number.precision(.fractionLength(1)))) s · 24 fps"
+                        : frame.capture.megapixels.map { " · " + $0.formatted(.number.precision(.fractionLength(1))) + " MP" } ?? ""))
                         .font(.callout.monospaced())
                     Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.seconds.formatted(.number.precision(.fractionLength(4)))) s · ƒ/\(frame.capture.aperture.formatted(.number.precision(.fractionLength(1))))")
                         .font(.caption)
@@ -1032,6 +1148,11 @@ private struct FrameView: View {
                     if frame.input == .hdr {
                         ShareLink(items: (0..<3).map { frame.folder(in: library.directory).appending(path: HDRBracket.filename($0)) }) {
                             Label("Export bracket DNGs", systemImage: "square.and.arrow.up")
+                        }
+                    } else if frame.input == .video {
+                        ShareLink(items: [frame.original(in: library.directory),
+                                          frame.folder(in: library.directory).appending(path: VideoRecipe.filename)]) {
+                            Label("Export log video and calibration", systemImage: "square.and.arrow.up")
                         }
                     } else if frame.input != .chart && frame.input != .multiple {
                         ShareLink(item: frame.original(in: library.directory)) {
@@ -1082,14 +1203,38 @@ private struct FrameView: View {
         showingZoom = true
     }
 
-    private func saveToPhotos(_ url: URL, frame: Frame) {
+    private func videoResult(_ frame: Frame, run: URL) -> some View {
+        let film = run.appending(path: "film.mov")
+        return VStack(alignment: .leading, spacing: 10) {
+            FilmPlayer(url: film)
+                .frame(height: 300)
+                .background(.black)
+            developmentAction(frame)
+            Button(savedRunID == frame.finishedID ? "Saved to Photos" : "Save film to Photos",
+                   systemImage: savedRunID == frame.finishedID ? "checkmark.circle" : "photo.badge.arrow.down") {
+                saveToPhotos(film, frame: frame, video: true)
+            }
+            .buttonStyle(.bordered)
+            .disabled(savingPhoto || savedRunID == frame.finishedID)
+            Menu("Export", systemImage: "square.and.arrow.up") {
+                ShareLink("Developed film (HEVC)", item: film)
+                ShareLink("First frame scan", item: run.appending(path: "scan.heic"))
+                ShareLink("First frame negative", item: run.appending(path: "negative.jpg"))
+                ShareLink("Recipe", item: run.appending(path: "recipe.json"))
+            }
+            .font(.subheadline)
+        }
+    }
+
+    private func saveToPhotos(_ url: URL, frame: Frame, video: Bool = false) {
         guard !savingPhoto else { return }
         savingPhoto = true
         Task {
             defer { savingPhoto = false }
             do {
-                let captureDate = Developer.captureDate(for: frame, source: frame.original(in: library.directory))
-                try await PhotosExport.save(url, captureDate: captureDate)
+                let captureDate = frame.input == .video ? frame.date
+                    : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
+                try await PhotosExport.save(url, captureDate: captureDate, video: video)
                 savedRunID = frame.finishedID
             } catch { library.notice = error.localizedDescription }
         }
@@ -1195,9 +1340,11 @@ private struct FrameView: View {
                 Picker("Quality", selection: $settings.quality) {
                     ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
                 }
-                Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
-                                                       set: { settings.scanSize = $0 })) {
-                    ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
+                if frame.input != .video {
+                    Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
+                                                           set: { settings.scanSize = $0 })) {
+                        ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
+                    }
                 }
                 setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
                 setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
@@ -1269,7 +1416,7 @@ private struct FrameView: View {
 }
 
 private enum PhotosExport {
-    nonisolated static func save(_ url: URL, captureDate: Date? = nil) async throws {
+    nonisolated static func save(_ url: URL, captureDate: Date? = nil, video: Bool = false) async throws {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw FilmError.message("This scan file is unavailable. Redevelop the frame before saving it.")
         }
@@ -1281,8 +1428,21 @@ private enum PhotosExport {
         try await PHPhotoLibrary.shared().performChanges { @Sendable in
             let request = PHAssetCreationRequest.forAsset()
             if let captureDate { request.creationDate = captureDate }
-            request.addResource(with: .photo, fileURL: url, options: nil)
+            request.addResource(with: video ? .video : .photo, fileURL: url, options: nil)
         }
+    }
+}
+
+private struct FilmPlayer: View {
+    let url: URL
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .onAppear { if player == nil { player = AVPlayer(url: url) } }
+            .onChange(of: url) { player = AVPlayer(url: url) }
+            .onDisappear { player?.pause() }
+            .accessibilityLabel("Developed film")
     }
 }
 
@@ -1377,3 +1537,75 @@ private struct Microscope: View {
         } catch { failed = true }
     }
 }
+
+#if DEBUG
+/// Records and develops a short Bayer clip on device, logging each step to the fixture library.
+@MainActor private struct VideoSelfTest {
+    let library: Library
+    let camera: Camera
+    let stocks: [Stock]
+
+    func run() async {
+        var log: [String: Any] = ["started": Date().ISO8601Format()]
+        let url = library.directory.appending(path: "video-selftest.json")
+        func note(_ key: String, _ value: Any) {
+            log[key] = value
+            if let data = try? JSONSerialization.data(withJSONObject: log, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        do {
+            for _ in 0..<100 where camera.input == nil || camera.busy { try await Task.sleep(for: .milliseconds(100)) }
+            note("photoInput", camera.input?.rawValue ?? "none")
+            guard camera.input == .bayer else { throw FilmError.message("Bayer still capture is unavailable.") }
+            let stills = try await camera.capture(useBracket: false)
+            guard let still = stills.first else { throw FilmError.message("No Bayer reference.") }
+            try still.data.write(to: library.directory.appending(path: "reference.dng"))
+            note("reference", (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(still.info))) ?? [:])
+            // Unattended: never block on the microphone prompt.
+            await camera.chooseMode(.video, requestMicrophone: false)
+            note("videoInput", camera.input?.rawValue ?? "none")
+            note("status", camera.status)
+            note("supportsVideo", camera.supportsVideo)
+            guard camera.input == .video else { throw FilmError.message("Video mode did not start: \(camera.status)") }
+            try await Task.sleep(for: .seconds(1.5))
+            try await camera.startRecording(in: library.prepareRecordingDirectory())
+            note("recording", "started")
+            try await Task.sleep(for: .seconds(3))
+            let recording = try await camera.stopRecording()
+            let encoder = JSONEncoder()
+            note("recipe", (try? JSONSerialization.jsonObject(with: encoder.encode(recording.recipe))) ?? [:])
+            note("movieBytes", (try? recording.movie.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
+            let preview = await LogVideoDecoder.poster(movie: recording.movie, recipe: recording.recipe, zoom: 1)
+            note("previewBytes", preview?.count ?? 0)
+            guard let stock = stocks.first(where: { $0.id == "daybreak" }) ?? stocks.first else { throw FilmError.message("No stock.") }
+            let frame = try library.adoptVideo(recording, preview: preview, stock: stock)
+            note("frame", frame.id.uuidString)
+            await camera.chooseMode(.photo)
+            let began = Date()
+            library.enqueue([frame.id])
+            while true {
+                try await Task.sleep(for: .milliseconds(500))
+                guard let current = library.frames.first(where: { $0.id == frame.id }) else { throw FilmError.message("Frame vanished.") }
+                if let progress = library.progress { note("progress", "\(progress.stage) \(progress.tiles)/\(progress.total)") }
+                if current.state == .developed {
+                    note("developSeconds", Date().timeIntervalSince(began))
+                    if let run = current.finishedID {
+                        note("run", run.uuidString)
+                        let report = current.run(run, in: library.directory).appending(path: "report.json")
+                        note("report", (try? JSONSerialization.jsonObject(with: Data(contentsOf: report))) ?? [:])
+                    }
+                    break
+                }
+                if current.state == .attention || current.state == .paused {
+                    throw FilmError.message("Development stopped: \(current.state.rawValue) \(current.error ?? "")")
+                }
+            }
+            note("result", "passed")
+        } catch {
+            note("result", "failed: \(error.localizedDescription)")
+        }
+        note("finished", Date().ISO8601Format())
+    }
+}
+#endif

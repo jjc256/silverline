@@ -73,6 +73,8 @@ enum SceneDecoder {
             image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
         case .bayer, .proRAW, .imported:
             image = renderedRAW(try linearRAW(url), rawColor: rawColor)
+        case .video:
+            throw FilmError.message("Video frames are developed frame by frame.")
         }
         guard let image, !image.extent.isEmpty, !image.extent.isInfinite else {
             throw FilmError.message("This input did not produce a usable scene image.")
@@ -81,14 +83,26 @@ enum SceneDecoder {
     }
 
     private static func linearRAW(_ url: URL) throws -> CIImage {
-        guard let raw = CIRAWFilter(imageURL: url) else {
+        guard let raw = configuredRAW(url) else {
             throw FilmError.message("The system RAW decoder could not open this DNG.")
         }
+        // Apple ProRAW stores part of the capture's exposure in its gain table map,
+        // which the decoder applies only with local tone mapping. Restore the map's
+        // global gain as plain exposure while leaving its local shaping disabled.
+        if raw.isLocalToneMapSupported { raw.exposure = gainTableExposure(url) }
+        guard let image = raw.outputImage, !image.extent.isEmpty, !image.extent.isInfinite else {
+            throw FilmError.message("The RAW decoder returned no image.")
+        }
+        return image
+    }
+
+    private static func configuredRAW(_ url: URL, scale: Float = 1) -> CIRAWFilter? {
+        guard let raw = CIRAWFilter(imageURL: url) else { return nil }
+        raw.scaleFactor = scale
         raw.boostAmount = 0
         raw.boostShadowAmount = 0
         // BaselineExposure normalizes the DNG's stored scene values. Keep it for
-        // both inputs: ProRAW otherwise becomes several stops too dark at high ISO.
-        // Creative local and global tone mapping are independently disabled.
+        // both inputs. Creative local and global tone mapping are independently disabled.
         raw.exposure = 0
         raw.shadowBias = 0
         raw.localToneMapAmount = 0
@@ -101,13 +115,53 @@ enum SceneDecoder {
         if #available(iOS 26.0, macOS 26.0, *) { raw.isHighlightRecoveryEnabled = false }
         raw.extendedDynamicRangeAmount = 1
         // Leave the DNG's as-shot neutral intact so RAW development shares the camera's white balance.
-        guard let image = raw.outputImage, !image.extent.isEmpty, !image.extent.isInfinite else {
-            throw FilmError.message("The RAW decoder returned no image.")
-        }
-        return image
+        return raw
     }
 
-    private static func renderedRAW(_ source: CIImage, rawColor: Float) -> CIImage {
+    /// The exposure, in EV, that the DNG's gain table map applies to the frame's
+    /// unclipped midtones: the median per-pixel gain between proxies decoded with
+    /// and without the map. Returns 0 when too few pixels can be compared.
+    static func gainTableExposure(_ url: URL) -> Float {
+        guard let probe = CIRAWFilter(imageURL: url) else { return 0 }
+        let longSide = max(probe.nativeSize.width, probe.nativeSize.height)
+        guard longSide > 0 else { return 0 }
+        let scale = Float(min(1, 512 / longSide))
+        let context = CIContext(options: [.workingColorSpace: linear, .cacheIntermediates: false])
+        func pixels(toneMapped: Bool) -> [SIMD4<Float>]? {
+            guard let raw = configuredRAW(url, scale: scale) else { return nil }
+            raw.localToneMapAmount = toneMapped ? 1 : 0
+            guard let image = raw.outputImage, !image.extent.isEmpty, !image.extent.isInfinite else { return nil }
+            let width = Int(image.extent.width), height = Int(image.extent.height)
+            guard width > 0, height > 0 else { return nil }
+            var rgba = [SIMD4<Float>](repeating: .zero, count: width * height)
+            rgba.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: width * 16,
+                               bounds: image.extent, format: .RGBAf, colorSpace: linear)
+            }
+            return rgba
+        }
+        guard let plain = pixels(toneMapped: false), let mapped = pixels(toneMapped: true),
+              plain.count == mapped.count else { return 0 }
+        func luma(_ p: SIMD4<Float>) -> Float { 0.2126 * p.x + 0.7152 * p.y + 0.0722 * p.z }
+        func peak(_ p: SIMD4<Float>) -> Float { max(p.x, max(p.y, p.z)) }
+        // Compare the interquartile range of unclipped pixels, where local
+        // contrast shaping is weakest and sensor noise does not dominate.
+        let usable = plain.indices.filter {
+            luma(plain[$0]) > 0.00001 && luma(mapped[$0]) > 0.00001 && peak(plain[$0]) < 0.95 && peak(mapped[$0]) < 0.95
+        }
+        guard usable.count >= 64 else { return 0 }
+        let levels = usable.map { luma(plain[$0]) }.sorted()
+        let low = levels[levels.count / 4], high = levels[levels.count * 3 / 4]
+        let gains = usable.compactMap { index -> Float? in
+            let level = luma(plain[index])
+            guard level >= low, level <= high else { return nil }
+            return log2(luma(mapped[index]) / level)
+        }.filter(\.isFinite).sorted()
+        guard gains.count >= 32 else { return 0 }
+        return min(4, max(-4, gains[gains.count / 2]))
+    }
+
+    static func renderedRAW(_ source: CIImage, rawColor: Float) -> CIImage {
         rawRendering?.apply(extent: source.extent, arguments: [source, min(1, max(0, rawColor))]) ?? source
     }
 
