@@ -509,7 +509,7 @@ private struct Workbench: View {
                     .onChange(of: camera.metering) { camera.configureMeter(manual: manual) }
                 }
             }
-            if let input = camera.input, input != .bayer, !(input == .proRAW && camera.preferProRAW), !camera.fallbackAllowed {
+            if camera.mode == .photo, let input = camera.input, input != .bayer, !(input == .proRAW && camera.preferProRAW), !camera.fallbackAllowed {
                 Button("Use \(input.rawValue)") { camera.fallbackAllowed = true }
                     .buttonStyle(.bordered)
                 Text(camera.status).font(.caption).multilineTextAlignment(.center)
