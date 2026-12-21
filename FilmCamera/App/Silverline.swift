@@ -205,12 +205,17 @@ private struct Workbench: View {
                 let bracketed = !manual && camera.bracket > 0
                 try library.checkStorage(bracketed ? 240_000_000 : 80_000_000)
                 let photos = try await camera.capture(useBracket: bracketed)
-                for photo in photos {
+                if bracketed, photos.count == 3 {
+                    let ordered = photos.sorted { ($0.info.bracketEV ?? 0) < ($1.info.bracketEV ?? 0) }
+                    let recipe = HDRBracket(exposures: ordered.map(\.info))
+                    var info = ordered[1].info
+                    info.bracketEV = nil
+                    try library.capture(data: JSONEncoder().encode(recipe), preview: ordered[1].preview,
+                                        input: .hdr, info: info, stock: stock, bracketData: ordered.map(\.data))
+                } else if let photo = photos.min(by: { abs($0.info.bracketEV ?? 0) < abs($1.info.bracketEV ?? 0) }) {
                     try library.capture(data: photo.data, preview: photo.preview, input: photo.input,
                                         info: photo.info, stock: stock)
-                }
-                if bracketed, photos.count != 3 {
-                    library.notice = "Saved \(photos.count) of the 3 bracket frames."
+                    if bracketed { library.notice = "Bracket incomplete. Saved the exposure closest to the metered exposure." }
                 }
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } catch { library.notice = error.localizedDescription }
@@ -390,12 +395,12 @@ private struct Workbench: View {
                             Menu {
                                 Picker("Exposure bracketing", selection: Binding(get: { camera.bracket }, set: { camera.bracket = $0 })) {
                                     Text("Off").tag(Float(0))
-                                    Text("3 frames · ±⅔ EV").tag(Float(2.0 / 3.0))
-                                    Text("3 frames · ±1 EV").tag(Float(1))
-                                    Text("3 frames · ±2 EV").tag(Float(2))
+                                    Text("HDR · ±⅔ EV").tag(Float(2.0 / 3.0))
+                                    Text("HDR · ±1 EV").tag(Float(1))
+                                    Text("HDR · ±2 EV").tag(Float(2))
                                 }
                             } label: {
-                                Label(camera.bracket == 0 ? "Bracket" : "3 × ±\(camera.bracket.formatted(.number.precision(.fractionLength(0...1))))",
+                                Label(camera.bracket == 0 ? "HDR" : "HDR ±\(camera.bracket.formatted(.number.precision(.fractionLength(0...1))))",
                                       systemImage: "square.stack")
                             }
                             .accessibilityLabel("Exposure bracketing")
@@ -433,7 +438,7 @@ private struct Workbench: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!camera.canCapture)
-                .accessibilityLabel(!manual && camera.bracket > 0 ? "Take three bracketed photos" : "Take photo")
+                .accessibilityLabel(!manual && camera.bracket > 0 ? "Take one HDR photo" : "Take photo")
                 Group {
                     if let lens = alternateCamera {
                         Button { switchLens(to: lens) } label: {
@@ -693,7 +698,7 @@ private struct LightTable: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selection.isEmpty)
-                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart }) {
+                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr }) {
                     Button("Multiple exposure", systemImage: "square.on.square") {
                         secondEV = 0
                         showCombine = true
@@ -776,7 +781,9 @@ private struct LightTable: View {
                 Text(frame.displayedStock.name).font(.subheadline.weight(.medium))
             }
             Text(frame.state.rawValue).foregroundStyle(.secondary)
-            if let ev = frame.capture.bracketEV {
+            if frame.input == .hdr {
+                Text("HDR · 3 exposures")
+            } else if let ev = frame.capture.bracketEV {
                 Text("Bracket · \(ev.formatted(.number.sign(strategy: .always()).precision(.fractionLength(0...1)))) EV")
             } else if frame.input != .multiple {
                 Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.lens)").lineLimit(1)
@@ -997,7 +1004,11 @@ private struct FrameView: View {
                             ShareLink(item: url) { Label("Export development report", systemImage: "doc.text") }
                         }
                     }
-                    if frame.input != .chart && frame.input != .multiple {
+                    if frame.input == .hdr {
+                        ShareLink(items: (0..<3).map { frame.folder(in: library.directory).appending(path: HDRBracket.filename($0)) }) {
+                            Label("Export bracket DNGs", systemImage: "square.and.arrow.up")
+                        }
+                    } else if frame.input != .chart && frame.input != .multiple {
                         ShareLink(item: frame.original(in: library.directory)) {
                             Label("Export original \(frame.input.fileExtension.uppercased())", systemImage: "square.and.arrow.up")
                         }

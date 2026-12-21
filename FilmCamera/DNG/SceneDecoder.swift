@@ -59,34 +59,182 @@ enum SceneDecoder {
             let folder = url.deletingLastPathComponent()
             let sources = recipe.layers.indices.map { folder.appending(path: recipe.filename($0)) }
             return try multiple(sources: sources, recipe: recipe, maximum: maxLongSide, rawColor: rawColor)
+        case .hdr:
+            let recipe = try JSONDecoder().decode(HDRBracket.self, from: Data(contentsOf: url))
+            guard recipe.exposures.count == 3 else { throw FilmError.message("The HDR bracket is incomplete.") }
+            let folder = url.deletingLastPathComponent()
+            let images = try (0..<3).map { try linearRAW(folder.appending(path: HDRBracket.filename($0))) }
+            let exposures = recipe.exposures.map { $0.seconds * $0.iso }
+            let merged = try hdr(images, exposures: exposures)
+            return renderedRAW(merged, rawColor: rawColor)
         case .heic:
             image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
         case .bayer, .proRAW, .imported:
-            guard let raw = CIRAWFilter(imageURL: url) else {
-                throw FilmError.message("The system RAW decoder could not open this DNG.")
-            }
-            raw.boostAmount = 0
-            raw.boostShadowAmount = 0
-            // Retain the DNG baseline exposure for the selected sensor.
-            raw.shadowBias = 0
-            raw.localToneMapAmount = 0
-            raw.luminanceNoiseReductionAmount = 0
-            raw.colorNoiseReductionAmount = 0
-            raw.sharpnessAmount = 0
-            raw.detailAmount = 0
-            raw.contrastAmount = 0
-            raw.isGamutMappingEnabled = false
-            if #available(iOS 26.0, macOS 26.0, *) { raw.isHighlightRecoveryEnabled = false }
-            raw.extendedDynamicRangeAmount = 1
-            // Leave the DNG's as-shot neutral intact so RAW development shares the camera's white balance.
-            image = raw.outputImage.map { source in
-                rawRendering?.apply(extent: source.extent, arguments: [source, min(1, max(0, rawColor))]) ?? source
-            }
+            image = renderedRAW(try linearRAW(url), rawColor: rawColor)
         }
         guard let image, !image.extent.isEmpty, !image.extent.isInfinite else {
             throw FilmError.message("This input did not produce a usable scene image.")
         }
         return image
+    }
+
+    private static func linearRAW(_ url: URL) throws -> CIImage {
+        guard let raw = CIRAWFilter(imageURL: url) else {
+            throw FilmError.message("The system RAW decoder could not open this DNG.")
+        }
+        raw.boostAmount = 0
+        raw.boostShadowAmount = 0
+        // Retain the DNG baseline exposure for the selected sensor.
+        raw.shadowBias = 0
+        raw.localToneMapAmount = 0
+        raw.luminanceNoiseReductionAmount = 0
+        raw.colorNoiseReductionAmount = 0
+        raw.sharpnessAmount = 0
+        raw.detailAmount = 0
+        raw.contrastAmount = 0
+        raw.isGamutMappingEnabled = false
+        if #available(iOS 26.0, macOS 26.0, *) { raw.isHighlightRecoveryEnabled = false }
+        raw.extendedDynamicRangeAmount = 1
+        // Leave the DNG's as-shot neutral intact so RAW development shares the camera's white balance.
+        guard let image = raw.outputImage, !image.extent.isEmpty, !image.extent.isInfinite else {
+            throw FilmError.message("The RAW decoder returned no image.")
+        }
+        return image
+    }
+
+    private static func renderedRAW(_ source: CIImage, rawColor: Float) -> CIImage {
+        rawRendering?.apply(extent: source.extent, arguments: [source, min(1, max(0, rawColor))]) ?? source
+    }
+
+    // Both comparisons take place in the reference exposure's linear-light domain.
+    // Clipped channels are compared as censored measurements rather than exact values.
+    private static let hdrMerge = CIColorKernel(source: """
+        float peak(vec3 a) { return max(a.r, max(a.g, a.b)); }
+        float mismatch(vec3 sample, vec3 reference, float ratio) {
+            vec3 expected = max(reference * ratio, vec3(0.0));
+            vec3 observed = max(sample, vec3(0.0));
+            vec3 difference = abs(min(expected, vec3(0.94)) - min(observed, vec3(0.94)));
+            // A saturated reference only supplies a lower bound on scene radiance.
+            vec3 lower = max(vec3(0.0), min(expected, vec3(0.94)) - min(observed, vec3(0.94)));
+            vec3 error = mix(difference, lower, step(vec3(0.94), reference));
+            vec3 tolerance = vec3(0.015 + 0.009 * ratio) + 0.16 * max(expected, observed);
+            return peak(error / tolerance);
+        }
+        kernel vec4 merge(__sample low, __sample middle, __sample high, float lowRatio, float highRatio) {
+            vec3 ref = middle.rgb;
+            float bright = peak(ref);
+            float dark = dot(max(ref, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float lowWeight = smoothstep(0.65, 0.98, bright)
+                * (1.0 - smoothstep(0.75, 0.98, peak(low.rgb))) * step(0.99, low.a);
+            float highWeight = (1.0 - smoothstep(0.018, 0.15, dark))
+                * (1.0 - smoothstep(0.75, 0.98, peak(high.rgb))) * step(0.99, high.a);
+            float lowMotion = mismatch(low.rgb, ref, lowRatio);
+            float highMotion = mismatch(high.rgb, ref, highRatio);
+            lowWeight *= 1.0 - smoothstep(0.7, 1.3, lowMotion);
+            highWeight *= 1.0 - smoothstep(0.7, 1.3, highMotion);
+            vec3 lowValue = low.rgb / lowRatio;
+            vec3 highValue = high.rgb / highRatio;
+            // Preserve actual extended-range information when the reference already carries it.
+            lowWeight *= 1.0 - smoothstep(1.02, 1.3, bright);
+            return vec4(mix(mix(ref, highValue, highWeight), lowValue, lowWeight), middle.a);
+        }
+        """)
+
+    // Register downsampled linear images against the middle exposure. The robust
+    // cost is capped so moving objects cannot dominate the camera-motion estimate.
+    static func hdr(_ images: [CIImage], exposures: [Double]) throws -> CIImage {
+        guard images.count == 3, exposures.count == 3,
+              exposures.allSatisfy({ $0.isFinite && $0 > 0 }),
+              exposures[0] < exposures[1], exposures[1] < exposures[2],
+              images.allSatisfy({ $0.extent.size == images[1].extent.size }) else {
+            throw FilmError.message("Invalid HDR exposure sequence.")
+        }
+        let reference = images[1]
+        let bounds = reference.extent
+        let scale = min(1, 768 / max(bounds.width, bounds.height))
+        let width = Int(bounds.width * scale)
+        let height = Int(bounds.height * scale)
+        guard width >= 16, height >= 16 else { return reference }
+        let context = CIContext(options: [.workingColorSpace: linear, .cacheIntermediates: false])
+        func samples(_ image: CIImage) -> [Float] {
+            var rgba = [SIMD4<Float>](repeating: .zero, count: width * height)
+            let reduced = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            rgba.withUnsafeMutableBytes {
+                context.render(reduced, toBitmap: $0.baseAddress!, rowBytes: width * 16,
+                               bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                               format: .RGBAf, colorSpace: linear)
+            }
+            return rgba.map { max(0, 0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z) }
+        }
+        let base = samples(reference)
+        var ratios = exposures.map { Float($0 / exposures[1]) }
+        var aligned = images
+        for index in [0, 2] {
+            let other = samples(images[index])
+            let ratio = ratios[index]
+            let radius = min(80, min(width, height) / 8)
+            let coarseStep = max(2, Int(max(width, height) / 96))
+            let sampleStep = max(4, Int(max(width, height) / 48))
+            // Find the displacement of the source relative to the reference.
+            func cost(_ dx: Int, _ dy: Int, stride step: Int) -> Float {
+                var error: Float = 0
+                var count = 0
+                for y in stride(from: radius, to: height - radius, by: step) {
+                    for x in stride(from: radius, to: width - radius, by: step) {
+                        let a = base[y * width + x]
+                        let b = other[(y + dy) * width + x + dx]
+                        guard a > 0.008, a < 0.72, b > 0.004, b < 0.85 else { continue }
+                        let residual = abs(log2((b + 0.006) / (a * ratio + 0.006)))
+                        error += min(residual, 0.8)
+                        count += 1
+                    }
+                }
+                return count > 16 ? error / Float(count) + 0.00008 * Float(abs(dx) + abs(dy)) : .infinity
+            }
+            var dx = 0, dy = 0
+            var best = cost(0, 0, stride: sampleStep)
+            for y in stride(from: -radius, through: radius, by: coarseStep) {
+                for x in stride(from: -radius, through: radius, by: coarseStep) {
+                    let score = cost(x, y, stride: sampleStep)
+                    if score < best { best = score; dx = x; dy = y }
+                }
+            }
+            let coarseX = dx, coarseY = dy
+            best = cost(dx, dy, stride: max(2, sampleStep / 2))
+            for y in max(-radius, coarseY - coarseStep)...min(radius, coarseY + coarseStep) {
+                for x in max(-radius, coarseX - coarseStep)...min(radius, coarseX + coarseStep) {
+                    let score = cost(x, y, stride: max(2, sampleStep / 2))
+                    if score < best { best = score; dx = x; dy = y }
+                }
+            }
+            // Refine the metadata ratio with unsaturated registered measurements.
+            // This accommodates differences in RAW decoder baseline exposure.
+            var measured: [Float] = []
+            for y in stride(from: radius, to: height - radius, by: 3) {
+                for x in stride(from: radius, to: width - radius, by: 3) {
+                    let a = base[y * width + x]
+                    let b = other[(y + dy) * width + x + dx]
+                    if a > 0.035, a < 0.65, b > 0.018, b < 0.72 { measured.append(b / a) }
+                }
+            }
+            if measured.count >= 32 {
+                measured.sort()
+                let estimate = measured[measured.count / 2]
+                if estimate > ratio * 0.67, estimate < ratio * 1.5 { ratios[index] = estimate }
+            }
+            aligned[index] = images[index]
+                .transformed(by: CGAffineTransform(translationX: bounds.minX - images[index].extent.minX - CGFloat(dx) / scale,
+                                                   y: bounds.minY - images[index].extent.minY + CGFloat(dy) / scale))
+                .composited(over: CIImage(color: .clear).cropped(to: bounds)).cropped(to: bounds)
+            if !best.isFinite || best > 0.55 {
+                aligned[index] = CIImage(color: .clear).cropped(to: bounds)
+            }
+        }
+        guard let merged = hdrMerge?.apply(extent: bounds, arguments: [aligned[0], reference, aligned[2], ratios[0], ratios[2]]) else {
+            throw FilmError.message("HDR merge could not be initialized.")
+        }
+        return merged
     }
 
     static func thumbnail(_ image: CIImage) -> Data? {
@@ -95,7 +243,7 @@ enum SceneDecoder {
 
     static func multiple(sources: [URL], recipe: MultipleExposure, maximum: CGFloat, rawColor: Float = defaultRawColor) throws -> CIImage {
         let images = try zip(sources, recipe.layers).map { url, layer in
-            guard layer.input != .multiple, layer.input != .chart, layer.gain.isFinite,
+            guard layer.input != .multiple, layer.input != .chart, layer.input != .hdr, layer.gain.isFinite,
                   layer.gain > 0, layer.gain <= 2 else { throw FilmError.message("Invalid multiple exposure layer.") }
             return frame(try image(url: url, input: layer.input, rawColor: rawColor), maxLongSide: maximum, zoom: layer.digitalZoomFactor ?? 1)
         }

@@ -119,12 +119,16 @@ struct Frame: Codable, Identifiable, Sendable {
     }
 
     @discardableResult
-    func capture(data: Data, preview: Data?, input: Input, info: CaptureInfo, stock: Stock, seed: UInt32? = nil, layers: [(URL, String)] = []) throws -> Frame {
+    func capture(data: Data, preview: Data?, input: Input, info: CaptureInfo, stock: Stock, seed: UInt32? = nil, layers: [(URL, String)] = [], bracketData: [Data] = []) throws -> Frame {
         let frame = Frame(id: UUID(), date: Date(), stock: stock, seed: seed ?? UInt32.random(in: .min ... .max),
                           input: input, capture: info)
         let staging = directory.appending(path: ".\(frame.id.uuidString)", directoryHint: .isDirectory)
         try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: staging) }
         try Self.persist(frame, at: staging.appending(path: "frame.json"))
+        for (index, exposure) in bracketData.enumerated() {
+            try exposure.write(to: staging.appending(path: HDRBracket.filename(index)))
+        }
         for (source, name) in layers { try files.copyItem(at: source, to: staging.appending(path: name)) }
         try data.write(to: staging.appending(path: frame.original(in: directory).lastPathComponent), options: .atomic)
         if let preview { try? preview.write(to: staging.appending(path: "preview.jpg"), options: .atomic) }
@@ -136,7 +140,7 @@ struct Frame: Codable, Identifiable, Sendable {
     @discardableResult
     func combine(_ selected: [Frame], secondEV: Float, stock: Stock) throws -> Frame {
         guard selected.count == 2, selected[0].id != selected[1].id,
-              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart }) else {
+              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr }) else {
             throw FilmError.message("Choose two original photos for a multiple exposure.")
         }
         let recipe = MultipleExposure(layers: [

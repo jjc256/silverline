@@ -335,7 +335,7 @@ actor Developer {
     }
 
     nonisolated static func captureDate(for frame: Frame, source: URL) -> Date? {
-        let properties = sourceProperties(source)
+        let properties = sourceProperties(frame.input == .hdr ? source.deletingLastPathComponent().appending(path: HDRBracket.filename(1)) : source)
         let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
         if let original = exif[originalDateKey] as? String {
             let formatter = exifDateFormatter()
@@ -356,7 +356,7 @@ actor Developer {
             kCGImagePropertyTIFFDictionary as String: tiff
         ]
         guard frame.input != .chart, frame.input != .multiple else { return result as CFDictionary }
-        let properties = sourceProperties(source)
+        let properties = sourceProperties(frame.input == .hdr ? source.deletingLastPathComponent().appending(path: HDRBracket.filename(1)) : source)
         let sourceTIFF = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
         let sourceEXIF = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
         for field in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFArtist,

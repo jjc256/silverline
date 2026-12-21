@@ -32,7 +32,7 @@ A captured frame stores the original and a stock snapshot in Application Support
 
 - **Matrix** weighs the frame and checks bright regions and saturated colors for highlight headroom. **Center-weighted** emphasizes the central circle. **Spot** meters near the point you tap and displays estimated preview luma.
 - Tap the lock or hold the viewfinder to toggle exposure lock. You can recompose with the locked exposure.
-- On supported Bayer RAW lenses, choose **Bracket** in auto exposure. One shutter press saves three separate DNG frames. The Light Table labels them with their bracket offsets.
+- On supported Bayer RAW lenses, choose **HDR** in auto exposure. One shutter press saves a single Light Table frame with three original DNGs. Development aligns the shorter and longer exposures to the middle exposure, normalizes them in linear light, and rejects inconsistent measurements caused by motion. All three DNGs are available to export.
 - In the Light Table menu, choose **Select frames**, select two original photos with the same orientation, and tap **Multiple exposure**. By default each shot contributes half its scene-linear exposure. **Create frame** copies both sources into a single frame you can develop with any stock.
 
 ## Film stocks

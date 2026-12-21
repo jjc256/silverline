@@ -111,13 +111,20 @@ struct Settings: Codable, Sendable {
 enum Input: String, Codable, Sendable {
     case bayer = "Bayer RAW", proRAW = "Apple ProRAW", heic = "Processed HEIC", imported = "Imported DNG", chart = "Synthetic scene"
     case multiple = "Multiple exposure"
+    case hdr = "HDR bracket"
     var fileExtension: String {
         switch self {
         case .bayer, .proRAW, .imported: "dng"
         case .heic: "heic"
-        case .chart, .multiple: "json"
+        case .chart, .multiple, .hdr: "json"
         }
     }
+}
+
+struct HDRBracket: Codable, Sendable {
+    let exposures: [CaptureInfo]
+
+    static func filename(_ index: Int) -> String { "Bracket-\(index + 1).dng" }
 }
 
 struct MultipleExposure: Codable, Sendable {
