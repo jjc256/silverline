@@ -616,6 +616,7 @@ private final class ZoomOverlay: UIView {
     private var enabled = false
     private var dragStart: CGFloat?
     private var dragOrigin: CGPoint = .zero
+    private var didDrag = false
     private var heldDetent: CGFloat?
     private var lastRequested: CGFloat?
     var change: ((CGFloat) -> Void)?
@@ -626,8 +627,7 @@ private final class ZoomOverlay: UIView {
         stack.spacing = 8
         stack.alignment = .center
         addSubview(stack)
-        dial.isUserInteractionEnabled = true
-        dial.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panDial(_:))))
+        dial.isUserInteractionEnabled = false
         dial.isHidden = true
         addSubview(dial)
     }
@@ -649,12 +649,11 @@ private final class ZoomOverlay: UIView {
                 button.tag = index
                 button.accessibilityIdentifier = "zoom-\(index)"
                 button.accessibilityLabel = "Zoom to \(label(stop))"
-                button.addTarget(self, action: #selector(tap(_:)), for: .touchUpInside)
-                let press = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
-                press.minimumPressDuration = 0.28
-                press.allowableMovement = 16
-                press.cancelsTouchesInView = true
-                button.addGestureRecognizer(press)
+                button.addTarget(self, action: #selector(touchDown(_:event:)), for: .touchDown)
+                button.addTarget(self, action: #selector(touchMoved(_:event:)),
+                                 for: [.touchDragInside, .touchDragOutside, .touchDragEnter, .touchDragExit])
+                button.addTarget(self, action: #selector(touchUp(_:event:)), for: [.touchUpInside, .touchUpOutside])
+                button.addTarget(self, action: #selector(touchCancelled), for: .touchCancel)
                 button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
                 button.heightAnchor.constraint(equalToConstant: 44).isActive = true
                 stack.addArrangedSubview(button)
@@ -696,54 +695,48 @@ private final class ZoomOverlay: UIView {
         dial.frame = bounds
     }
 
-    // An open wheel accepts its own drags. The surrounding preview stays interactive.
+    // The same button tracks the finger from touch-down through release.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        enabled && (dial.isHidden ? stack.frame.contains(point) : dial.frame.contains(point))
+        enabled && stack.frame.contains(point)
     }
 
-    @objc private func tap(_ sender: UIButton) {
-        guard enabled, dragStart == nil, stops.indices.contains(sender.tag) else { return }
-        change?(stops[sender.tag])
+    @objc private func touchDown(_ sender: UIButton, event: UIEvent) {
+        guard enabled, stops.indices.contains(sender.tag),
+              let touch = event.allTouches?.first else { return }
+        let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
+        let start = sender.tag == active ? zoom : stops[sender.tag]
+        dial.isHidden = false
+        stack.alpha = 0.05
+        beginDrag(at: touch.location(in: self), zoom: start)
+        if start != zoom { change?(start) }
     }
 
-    @objc private func hold(_ gesture: UILongPressGestureRecognizer) {
-        guard let button = gesture.view as? UIButton, stops.indices.contains(button.tag) else { return }
-        switch gesture.state {
-        case .began:
-            guard enabled else { return }
-            let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
-            let start = button.tag == active ? zoom : stops[button.tag]
-            dial.isHidden = false
-            stack.alpha = 0.05
-            beginDrag(at: gesture.location(in: self), zoom: start)
-            if start != zoom { change?(start) }
-        case .changed, .ended:
-            drag(to: gesture.location(in: self))
-            if gesture.state == .ended { finishDrag() }
-        case .cancelled, .failed:
-            finishDrag()
-        default: break
+    @objc private func touchMoved(_ sender: UIButton, event: UIEvent) {
+        guard let touch = event.allTouches?.first else { return }
+        drag(to: touch.location(in: self))
+    }
+
+    @objc private func touchUp(_ sender: UIButton, event: UIEvent?) {
+        if let touch = event?.allTouches?.first, dragStart != nil {
+            let location = touch.location(in: self)
+            if !didDrag, abs(location.x - dragOrigin.x) < 3, stops.indices.contains(sender.tag), enabled {
+                change?(stops[sender.tag])
+            } else {
+                drag(to: location)
+            }
+        } else if dragStart == nil, enabled, stops.indices.contains(sender.tag) {
+            // Programmatic and accessibility button activation has no touch event.
+            change?(stops[sender.tag])
         }
+        dismiss()
     }
 
-    @objc private func panDial(_ gesture: UIPanGestureRecognizer) {
-        guard enabled, !dial.isHidden else { return }
-        let location = gesture.location(in: self)
-        switch gesture.state {
-        case .began:
-            beginDrag(at: CGPoint(x: location.x - gesture.translation(in: self).x, y: location.y), zoom: zoom)
-            drag(to: location)
-        case .changed, .ended:
-            drag(to: location)
-            if gesture.state == .ended { finishDrag() }
-        case .cancelled, .failed: finishDrag()
-        default: break
-        }
-    }
+    @objc private func touchCancelled() { dismiss() }
 
     private func beginDrag(at origin: CGPoint, zoom: CGFloat) {
         dragStart = zoom
         dragOrigin = origin
+        didDrag = false
         heldDetent = nearestDetent(to: zoom, within: 0.012)
         lastRequested = zoom
         feedback.prepare()
@@ -752,6 +745,8 @@ private final class ZoomOverlay: UIView {
     private func drag(to location: CGPoint) {
         guard let start = dragStart, enabled else { return }
         let translation = location.x - dragOrigin.x
+        if abs(translation) >= 3 { didDrag = true }
+        guard didDrag else { return }
         let radius = max(108, bounds.width * 0.57)
         let proposed = min(maximum, max(minimum, start * exp(-translation / (radius * ZoomDial.radiansPerLogUnit))))
         let next = snapped(proposed)
