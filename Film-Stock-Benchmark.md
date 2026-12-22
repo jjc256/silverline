@@ -1,5 +1,7 @@
 # Silverline film-stock benchmark
 
+The results below describe the earlier stock presets. Version 0.2.40 introduced [manufacturer-based stock profiles](Film-Stock-Profiles.md), which require a new paired-image benchmark.
+
 ## Paired sources
 
 | Source | What I verified | Benchmark status |

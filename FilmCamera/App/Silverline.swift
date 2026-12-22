@@ -1733,7 +1733,7 @@ private struct FrameView: View {
                     setting("RAW color", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
                             set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
                 }
-                if [.bayer, .proRAW, .imported, .hdr, .multiple].contains(frame.input) {
+                if [.bayer, .proRAW, .imported, .hdr, .multiple, .video].contains(frame.input) {
                     noiseReductionControl
                 }
                 Toggle("Balance indoor exposure", isOn: Binding(

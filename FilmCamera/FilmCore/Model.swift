@@ -13,6 +13,8 @@ struct Stock: Codable, Identifiable, Sendable {
     let scanChroma: [Float]?
     let dyeDensityGains: [Float]?
     let dyeDensityExponent: Float?
+    let referenceFilm: String?
+    let spectralProfile: FilmSpectralProfile?
 
     var isNeutral: Bool { id == "neutral" }
 
@@ -27,7 +29,7 @@ struct Stock: Codable, Identifiable, Sendable {
         return SIMD3(gains[0], gains[1], gains[2])
     }
 
-    var label: String { scenario.map { "\(name) · \($0)" } ?? name }
+    var label: String { referenceFilm.map { "\(name) · \($0)" } ?? scenario.map { "\(name) · \($0)" } ?? name }
 
     func reciprocityGains(seconds: Double) -> SIMD3<Float> {
         guard seconds.isFinite, seconds > 1 else { return SIMD3(repeating: 1) }
@@ -56,6 +58,14 @@ struct Stock: Codable, Identifiable, Sendable {
         }
         return try JSONDecoder().decode([Stock].self, from: Data(contentsOf: url))
     }
+}
+
+/// Relative sensitivity and dye absorption sampled over the engine's 16 wavelengths.
+/// Values are ordered red-, green-, and blue-sensitive (cyan, magenta, yellow forming).
+struct FilmSpectralProfile: Codable, Sendable {
+    let sensitivity: [[Float]]
+    let dyeAbsorption: [[Float]]?
+    let baseDensity: [Float]?
 }
 
 struct StockRendering: Codable, Sendable {
@@ -136,10 +146,10 @@ struct RAWNoiseReduction: Sendable {
 
     static let disabled = Self(strength: 0)
 
-    func amount(for automaticAmount: Float) -> Float {
+    func amount(for automaticAmount: Float, maximum: Float = 1) -> Float {
         let level = strength.isFinite ? min(1, max(0, strength)) : Self.automatic
         if level <= Self.automatic { return automaticAmount * (2 * level) }
-        return automaticAmount + (1 - automaticAmount) * (2 * level - 1)
+        return automaticAmount + (maximum - automaticAmount) * (2 * level - 1)
     }
 }
 
@@ -466,12 +476,23 @@ struct SpectralFilm {
             return exp(-0.5 * z * z)
         }
         let basis = Self.linearSRGBBasis
-        let samples = wavelengths.map { lambda -> SIMD3<Float> in
+        let genericSamples = wavelengths.map { lambda -> SIMD3<Float> in
             let red = gaussian(lambda, 620, 44)
             let green = gaussian(lambda, 540, 33)
             // Short-wave light is absorbed by the yellow filter in front of green/red.
             let yellow = 0.05 + 0.95 / (1 + exp(-(lambda - 505) / 12))
             return SIMD3(red * yellow, green * yellow, gaussian(lambda, 455, 34))
+        }
+        func triples(_ values: [[Float]]?) -> [SIMD3<Float>]? {
+            guard let values, values.count == wavelengths.count,
+                  values.allSatisfy({ $0.count == 3 && $0.allSatisfy { $0.isFinite && $0 >= 0 } }) else { return nil }
+            return values.map { SIMD3($0[0], $0[1], $0[2]) }
+        }
+        let profileSamples = triples(stock.spectralProfile?.sensitivity)
+        let samples = profileSamples ?? genericSamples
+        let measuredDyes = triples(stock.spectralProfile?.dyeAbsorption)
+        let measuredBase = stock.spectralProfile?.baseDensity.flatMap { values in
+            values.count == wavelengths.count && values.allSatisfy { $0.isFinite && $0 >= 0 } ? values : nil
         }
         let scanner = wavelengths.map { lambda in
             SIMD3(gaussian(lambda, 620, 30), gaussian(lambda, 540, 25), gaussian(lambda, 457, 22))
@@ -496,7 +517,7 @@ struct SpectralFilm {
         bands = wavelengths.indices.map { index in
             let input = stock.reverse ? basis[15 - index] : basis[index]
             let wavelength = wavelengths[index]
-            let response = samples[index] / normalizer
+            let response = samples[index] / simd_max(normalizer, SIMD3(repeating: 0.000001))
             let transmission = interpolate(stock.attenuation, wavelength)
             let coupling = fresnel * transmission * transmission * (1 - stock.backing)
                 * interpolate(stock.returnGain, wavelength)
@@ -506,10 +527,9 @@ struct SpectralFilm {
             greenField += input.y * flatResponse
             blueField += input.z * flatResponse
             let sensor = scanner[index] / scannerSum
-            let cyan = gaussian(wavelength, 633, 51)
-            let magenta = gaussian(wavelength, 545, 35)
-            let yellow = gaussian(wavelength, 449, 43)
-            let mask = 0.055 + 0.34 * gaussian(wavelength, 446, 65) + 0.07 * gaussian(wavelength, 550, 55)
+            let dyes = measuredDyes?[index] ?? SIMD3(gaussian(wavelength, 633, 51),
+                                                        gaussian(wavelength, 545, 35), gaussian(wavelength, 449, 43))
+            let mask = measuredBase?[index] ?? (0.055 + 0.34 * gaussian(wavelength, 446, 65) + 0.07 * gaussian(wavelength, 550, 55))
             let spread = interpolate(stock.sigma, wavelength)
             let taps = (0...8).map { i -> Float in
                 let distance = Float(i) / (3.4 * spread)
@@ -519,7 +539,7 @@ struct SpectralFilm {
             return Band(source: [input.x, input.y, input.z, 0],
                         response: [response.x, response.y, response.z, 0],
                         optics: [coupling, spread, wavelength, 0],
-                        scanner: [sensor.x, sensor.y, sensor.z, 0], dyes: [cyan * dyeScale.x, magenta * dyeScale.y, yellow * dyeScale.z, pow(10, -mask)],
+                        scanner: [sensor.x, sensor.y, sensor.z, 0], dyes: [dyes.x * dyeScale.x, dyes.y * dyeScale.y, dyes.z * dyeScale.z, pow(10, -mask)],
                         taps0: SIMD4(taps[0], taps[1], taps[2], taps[3]) / weights,
                         taps4: SIMD4(taps[4], taps[5], taps[6], taps[7]) / weights,
                         taps8: [taps[8] / weights, 0, 0, 0])

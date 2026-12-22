@@ -177,6 +177,19 @@ enum SceneDecoder {
         rawRendering?.apply(extent: source.extent, arguments: [source, min(1, max(0, rawColor))]) ?? source
     }
 
+    /// Bayer video has already been demosaiced into a scene-linear log recording,
+    /// so the DNG decoder's adaptive noise controls are unavailable for its frames.
+    static func denoiseVideo(_ source: CIImage, noiseReduction: RAWNoiseReduction) -> CIImage {
+        guard noiseReduction.strength != 0 else { return source }
+        let filter = CIFilter.noiseReduction()
+        let defaultLevel = filter.noiseLevel
+        let maximum = (filter.attributes["inputNoiseLevel"] as? [String: Any])?[kCIAttributeSliderMax] as? NSNumber
+        filter.inputImage = source.clampedToExtent()
+        filter.noiseLevel = noiseReduction.amount(for: defaultLevel, maximum: max(defaultLevel, maximum?.floatValue ?? 0.1))
+        filter.sharpness = 0
+        return filter.outputImage?.cropped(to: source.extent) ?? source
+    }
+
     // Both comparisons take place in the reference exposure's linear-light domain.
     // Clipped channels are compared as censored measurements rather than exact values.
     private static let hdrMerge = CIColorKernel(source: """

@@ -9,6 +9,7 @@ import simd
     static func main() async throws {
         setvbuf(stdout, nil, _IONBF, 0)
         try checkStabilization()
+        try checkDenoising()
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "bayer-video-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -199,6 +200,36 @@ import simd
         }
         try recipe.write(beside: movie)
         print("Passed Bayer video round trip, highlight clipping, rotation, stabilization, audio, incomplete-clip rejection and film development.")
+    }
+
+    private static func checkDenoising() throws {
+        let width = 64, height = 64
+        let pixels: [SIMD4<Float>] = (0..<(width * height)).map { index in
+            let noise: Float = (index / width + index % width).isMultiple(of: 2) ? 0.005 : -0.005
+            return SIMD4(0.18 + noise, 0.18 - noise, 0.18 + noise, 1)
+        }
+        let data = pixels.withUnsafeBytes { Data($0) }
+        let source = CIImage(bitmapData: data, bytesPerRow: width * 16, size: CGSize(width: width, height: height),
+                             format: .RGBAf, colorSpace: SceneDecoder.linear)
+        let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear])
+        func render(_ image: CIImage) -> [SIMD4<Float>] {
+            var result = [SIMD4<Float>](repeating: .zero, count: width * height)
+            result.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: width * 16, bounds: source.extent,
+                               format: .RGBAf, colorSpace: SceneDecoder.linear)
+            }
+            return result
+        }
+        let automatic = SceneDecoder.denoiseVideo(source, noiseReduction: .init())
+        let off = render(SceneDecoder.denoiseVideo(source, noiseReduction: .disabled))
+        let cleaned = render(automatic)
+        func residual(_ values: [SIMD4<Float>]) -> Float {
+            values.reduce(0) { $0 + abs($1.x - $1.y) } / Float(values.count)
+        }
+        guard automatic.extent == source.extent, off == render(source), residual(cleaned) < residual(off) else {
+            throw FilmError.message("Video denoising did not preserve extent, bypass, or reduce chromatic noise.")
+        }
+        print("Video noise residual", residual(off), "→", residual(cleaned))
     }
 
     private static func checkStabilization() throws {

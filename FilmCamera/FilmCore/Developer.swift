@@ -61,7 +61,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 19
+    static let revision = 20
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>
@@ -698,6 +698,7 @@ extension Developer {
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 var scene = try LogVideoDecoder.scene(pixels, recipe: recipe, zoom: frame.capture.digitalZoomFactor ?? 1,
                                                       maxLongSide: 1920)
+                scene = SceneDecoder.denoiseVideo(scene, noiseReduction: settings.rawNoiseReduction)
                 if let stabilization { scene = stabilization.apply(scene, at: index) }
                 scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
                 let seed = index == 0 ? frame.seed : CrystalGrid.hash(frame.seed ^ (UInt32(truncatingIfNeeded: index) &* 0x9e37_79b9))
