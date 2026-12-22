@@ -1,6 +1,6 @@
 # Film stock profiles
 
-Silverline 0.2.40 uses published film characteristics to inform its spectral emulsion models. Daybreak and Neutral retain their existing profiles.
+Silverline 0.2.40 uses published film characteristics to inform its spectral emulsion models. Daybreak and Neutral retain their existing profiles. Since version 0.2.41, film stocks are displayed under their reference film names; the first column below records the previous names.
 
 | Silverline stock | Reference | Source data |
 | --- | --- | --- |

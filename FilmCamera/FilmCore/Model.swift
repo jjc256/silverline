@@ -29,7 +29,7 @@ struct Stock: Codable, Identifiable, Sendable {
         return SIMD3(gains[0], gains[1], gains[2])
     }
 
-    var label: String { referenceFilm.map { "\(name) · \($0)" } ?? scenario.map { "\(name) · \($0)" } ?? name }
+    var label: String { name }
 
     func reciprocityGains(seconds: Double) -> SIMD3<Float> {
         guard seconds.isFinite, seconds > 1 else { return SIMD3(repeating: 1) }

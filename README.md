@@ -56,15 +56,15 @@ Use **Free up space** in the Light Table menu to store frames in Photos and in a
 
 ## Film stocks
 
-Start with **Daybreak 200** for general photos, then redevelop the same capture with another stock to compare.
+Start with **Kodak Gold 200** for general photos, then redevelop the same capture with another stock to compare.
 
-- **Daybreak 200** warms up sunny snapshots and everyday daylight.
-- **Velvet 400** (Kodak Portra 400) for portraits, window light, and overcast days.
-- **Summit 100** (Kodak Ektar 100) for vivid colors, landscapes, and fine grain.
-- **Nightshift 800** (CineStill 800T) for tungsten-lit scenes and warm halation around bright lights.
-- **Cinema 250D** (Kodak Vision3 250D) for daylight cinematography with a gentler contrast curve.
-- **Argent 400** (Ilford HP5 Plus) for general-purpose black-and-white photography.
-- **Reportage 3200** (Ilford Delta 3200) for black-and-white low-light photography.
+- **Kodak Gold 200** warms up sunny snapshots and everyday daylight.
+- **Kodak Portra 400** for portraits, window light, and overcast days.
+- **Kodak Ektar 100** for vivid colors, landscapes, and fine grain.
+- **CineStill 800T** for tungsten-lit scenes and warm halation around bright lights.
+- **Kodak Vision3 250D** for daylight cinematography with a gentler contrast curve.
+- **Ilford HP5 Plus** for general-purpose black-and-white photography.
+- **Ilford Delta 3200** for black-and-white low-light photography.
 - **Neutral** for direct RAW rendering without the film emulsion simulation.
 
 All stocks, manual controls, DNG import, batch development, and exports are available in the local app.

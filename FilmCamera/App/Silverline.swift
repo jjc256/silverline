@@ -1214,7 +1214,7 @@ private struct LightTable: View {
                 .background(.black)
                 .clipped()
             if frame.state != .captured {
-                Text(frame.displayedStock.name).font(.subheadline.weight(.medium))
+                Text((stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.subheadline.weight(.medium))
             }
             Text(frame.state.rawValue).foregroundStyle(.secondary)
             if frame.savedToPhotos {
@@ -1417,7 +1417,7 @@ private struct FrameView: View {
             if let frame = library.frames.first(where: { $0.id == id }) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
-                        Text(frame.finishedID == nil ? "Frame" : frame.displayedStock.name).font(.title.weight(.semibold))
+                        Text(frame.finishedID == nil ? "Frame" : (stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
                         Spacer()
                         ThermalReadout()
                     }
@@ -1820,7 +1820,7 @@ private struct FrameView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if frame.state == .paused || (frame.state == .attention && frame.runID != nil) {
-                    Button("Resume \(frame.stock.name)") { library.enqueue([id]) }.buttonStyle(.bordered)
+                    Button("Resume \((stocks.first(where: { $0.id == frame.stock.id }) ?? frame.stock).name)") { library.enqueue([id]) }.buttonStyle(.bordered)
                 }
                 if library.paused {
                     Button("Resume development queue") { library.toggleQueue() }
