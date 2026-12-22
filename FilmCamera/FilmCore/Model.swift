@@ -119,22 +119,28 @@ struct Settings: Codable, Sendable {
     var brightnessEV: Float?
     var scanContrast: Float?
     var rawColor: Float?
-    var chromaticNoiseReduction: Float?
-    var luminanceNoiseReduction: Float?
+    var noiseReductionStrength: Float?
     var scanSize: ScanSize?
     var stabilizeVideo: Bool?
     var videoStabilizationEnabled: Bool { stabilizeVideo ?? true }
     var rawNoiseReduction: RAWNoiseReduction {
-        RAWNoiseReduction(chromatic: chromaticNoiseReduction, luminance: luminanceNoiseReduction)
+        RAWNoiseReduction(strength: noiseReductionStrength ?? RAWNoiseReduction.automatic)
     }
 }
 
-/// Nil retains the RAW decoder's own per-image default for that channel.
+/// A single scale running from no denoising through each channel's automatic
+/// amount at the midpoint, to maximum denoising at the upper end.
 struct RAWNoiseReduction: Sendable {
-    var chromatic: Float? = nil
-    var luminance: Float? = nil
+    static let automatic: Float = 0.5
+    var strength: Float = Self.automatic
 
-    static let disabled = Self(chromatic: 0, luminance: 0)
+    static let disabled = Self(strength: 0)
+
+    func amount(for automaticAmount: Float) -> Float {
+        let level = strength.isFinite ? min(1, max(0, strength)) : Self.automatic
+        if level <= Self.automatic { return automaticAmount * (2 * level) }
+        return automaticAmount + (1 - automaticAmount) * (2 * level - 1)
+    }
 }
 
 enum Input: String, Codable, Sendable {

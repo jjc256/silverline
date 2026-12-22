@@ -109,13 +109,15 @@ enum SceneDecoder {
         raw.exposure = 0
         raw.shadowBias = 0
         raw.localToneMapAmount = 0
-        // Unset overrides retain Apple's image-dependent strengths. Apply the
-        // denoising to the sensor image before any RAW color or film rendering.
-        if raw.isLuminanceNoiseReductionSupported, let amount = noiseReduction.luminance, amount.isFinite {
-            raw.luminanceNoiseReductionAmount = min(1, max(0, amount))
+        // Retain each channel's image-dependent default at the slider midpoint.
+        // Changes interpolate from off to automatic to maximum before film rendering.
+        if noiseReduction.strength != RAWNoiseReduction.automatic, raw.isLuminanceNoiseReductionSupported {
+            let amount = raw.luminanceNoiseReductionAmount
+            raw.luminanceNoiseReductionAmount = noiseReduction.amount(for: amount)
         }
-        if raw.isColorNoiseReductionSupported, let amount = noiseReduction.chromatic, amount.isFinite {
-            raw.colorNoiseReductionAmount = min(1, max(0, amount))
+        if noiseReduction.strength != RAWNoiseReduction.automatic, raw.isColorNoiseReductionSupported {
+            let amount = raw.colorNoiseReductionAmount
+            raw.colorNoiseReductionAmount = noiseReduction.amount(for: amount)
         }
         raw.sharpnessAmount = 0
         raw.detailAmount = 0
