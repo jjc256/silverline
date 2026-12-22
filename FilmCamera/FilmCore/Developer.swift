@@ -116,7 +116,7 @@ actor Developer {
         let reportURL = run.appending(path: "report.json")
         let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
         do {
-            _ = try initialize()
+            if !frame.stock.isNeutral { _ = try initialize() }
             await progress(.init(stage: "Decoding sensor", tiles: 0, total: 1, tileHeight: 0, elapsed: 0))
             try Task.checkCancellation()
             let original = sourceOverride ?? frame.original(in: directory)
@@ -126,7 +126,7 @@ actor Developer {
                                                                  rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),
                                                maxLongSide: CGFloat(size.rawValue), zoom: frame.capture.digitalZoomFactor ?? 1)
             let developed = try await develop(scene: scene, frame: frame, seed: frame.seed, settings: settings,
-                                              tables: FilmTables(stock: frame.stock, settings: settings),
+                                              tables: frame.stock.isNeutral ? nil : FilmTables(stock: frame.stock, settings: settings),
                                               balanceOverride: nil, run: run, report: &report, checkpoints: true,
                                               context: context, start: start, progress: progress)
             let scan = developed.scan, negative = developed.negative
@@ -135,7 +135,9 @@ actor Developer {
             try Task.checkCancellation()
             let metadata = Self.exportMetadata(for: frame, source: original)
             try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata)
-            try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
+            if let negative {
+                try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
+            }
             try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata)
             try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata)
             try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
@@ -152,8 +154,65 @@ actor Developer {
     }
 
     struct Developed {
-        let scan, negative: any MTLBuffer
+        let scan: any MTLBuffer
+        let negative: (any MTLBuffer)?
         let width, height: Int
+    }
+
+    /// Convert the decoded scene to a standard display image without exposing a film emulsion.
+    private func renderNeutral(scene: CIImage, frame: Frame, settings: Settings, balanceOverride: Float?,
+                               run: URL, report: inout Report, checkpoints: Bool, context: CIContext,
+                               start: Date, progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Developed {
+        let width = Int(scene.extent.width), height = Int(scene.extent.height)
+        guard width > 1, height > 1, let device = gpu ?? MTLCreateSystemDefaultDevice(),
+              width * height * 4 <= device.maxBufferLength,
+              let scan = device.makeBuffer(length: width * height * 4, options: .storageModeShared) else {
+            throw FilmError.message("There is insufficient memory to render this frame.")
+        }
+        try Task.checkCancellation()
+        let balance: Float
+        if let balanceOverride { balance = balanceOverride }
+        else if frame.input != .chart, settings.autoBalance ?? true {
+            let scale = min(1, 64 / max(scene.extent.width, scene.extent.height))
+            let proxy = scene.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let area = proxy.extent.integral
+            let w = Int(area.width), h = Int(area.height)
+            var pixels = [SIMD4<Float>](repeating: .zero, count: w * h)
+            context.render(proxy, toBitmap: &pixels, rowBytes: w * 16, bounds: area,
+                           format: .RGBAf, colorSpace: SceneDecoder.linear)
+            var luminance: [Float] = []
+            for y in h / 8..<h - h / 8 {
+                for x in w / 8..<w - w / 8 {
+                    let rgb = pixels[y * w + x]
+                    luminance.append(0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z)
+                }
+            }
+            balance = SceneBalance.correction(for: luminance, maximumBrightening: frame.input == .proRAW ? 4 : 1.65)
+        } else { balance = 0 }
+        var image = scene
+        let ev = balance + (settings.brightnessEV ?? 0)
+        if ev != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev]) }
+        if let contrast = settings.scanContrast, contrast != 0 {
+            image = image.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1 + contrast])
+        }
+        await progress(.init(stage: "Rendering neutral scan", tiles: 0, total: 1, tileHeight: 0,
+                             elapsed: Date().timeIntervalSince(start)))
+        context.render(image, toBitmap: scan.contents(), rowBytes: width * 4, bounds: scene.extent,
+                       format: .RGBA8, colorSpace: SceneDecoder.display)
+        try Task.checkCancellation()
+        report.width = width
+        report.height = height
+        report.automaticBalanceEV = balance
+        report.spectralBands = 0
+        report.emulsionPopulationCount = 0
+        report.crystalEvaluations = 0
+        report.gpuWorkingBytes = width * height * 4
+        report.stages["Neutral scan"] = Date().timeIntervalSince(start)
+        if checkpoints, let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(scene, maxLongSide: 960),
+                                                               colorSpace: SceneDecoder.display) {
+            try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
+        }
+        return Developed(scan: scan, negative: nil, width: width, height: height)
     }
 
     /// Precomputed stock tables shared by every frame developed with one stock and bath.
@@ -171,10 +230,16 @@ actor Developer {
 
     /// Runs the emulsion, development and scan kernels on one scene-linear image.
     /// Stills keep checkpoints and per-stage report writes; video frames skip them.
-    func develop(scene: CIImage, frame: Frame, seed: UInt32, settings: Settings, tables: FilmTables,
+    func develop(scene: CIImage, frame: Frame, seed: UInt32, settings: Settings, tables: FilmTables?,
                  balanceOverride: Float?, run: URL, report: inout Report, checkpoints: Bool,
                  context: CIContext, start: Date,
                  progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Developed {
+        if frame.stock.isNeutral {
+            return try await renderNeutral(scene: scene, frame: frame, settings: settings,
+                                           balanceOverride: balanceOverride, run: run, report: &report,
+                                           checkpoints: checkpoints, context: context, start: start, progress: progress)
+        }
+        guard let tables else { throw FilmError.message("The film stock tables are unavailable.") }
         let (device, commands) = try initialize()
         let reportURL = run.appending(path: "report.json")
         do {
@@ -578,7 +643,7 @@ extension Developer {
         let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
         var film: FilmMovieWriter?
         do {
-            _ = try initialize()
+            if !frame.stock.isNeutral { _ = try initialize() }
             let original = sourceOverride ?? frame.original(in: directory)
             let recipe = try VideoRecipe.load(beside: original)
             let asset = AVURLAsset(url: original)
@@ -612,7 +677,7 @@ extension Developer {
             guard reader.startReading() else {
                 throw reader.error ?? FilmError.message("The original video cannot be read.")
             }
-            let tables = FilmTables(stock: frame.stock, settings: settings)
+            let tables = frame.stock.isNeutral ? nil : FilmTables(stock: frame.stock, settings: settings)
             var balance: Float? = settings.autoBalance == false ? 0 : nil
             var firstTime: CMTime?
             var lastTime = CMTime.zero
@@ -646,8 +711,10 @@ extension Developer {
                                     to: run.appending(path: "scan.heic"), metadata: metadata)
                     try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .jpeg,
                                     to: run.appending(path: "scan.jpg"), metadata: metadata)
-                    try Self.encode(developed.negative, width: developed.width, height: developed.height, type: .jpeg,
-                                    to: run.appending(path: "negative.jpg"), metadata: metadata)
+                    if let negative = developed.negative {
+                        try Self.encode(negative, width: developed.width, height: developed.height, type: .jpeg,
+                                        to: run.appending(path: "negative.jpg"), metadata: metadata)
+                    }
                     if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(scene, maxLongSide: 960) , colorSpace: SceneDecoder.display) {
                         try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
                     }

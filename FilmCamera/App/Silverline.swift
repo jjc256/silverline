@@ -1483,7 +1483,8 @@ private struct FrameView: View {
         .background(ink.ignoresSafeArea())
         .fullScreenCover(isPresented: $showingZoom) {
             if let zoomImage {
-                PhotoViewer(url: zoomImage, inspect: zoomImage.lastPathComponent == "scan.heic" ? { point in
+                PhotoViewer(url: zoomImage, inspect: zoomImage.lastPathComponent == "scan.heic" &&
+                            library.frames.first(where: { $0.id == id })?.displayedStock.isNeutral == false ? { point in
                     inspect = point
                     showingZoom = false
                     Task { @MainActor in
@@ -1612,7 +1613,9 @@ private struct FrameView: View {
             Menu("Export", systemImage: "square.and.arrow.up") {
                 ShareLink("Developed film (HEVC)", item: film)
                 ShareLink("First frame scan", item: run.appending(path: "scan.heic"))
-                ShareLink("First frame negative", item: run.appending(path: "negative.jpg"))
+                if !frame.displayedStock.isNeutral {
+                    ShareLink("First frame negative", item: run.appending(path: "negative.jpg"))
+                }
                 ShareLink("Recipe", item: run.appending(path: "recipe.json"))
             }
             .font(.subheadline)
@@ -1638,12 +1641,14 @@ private struct FrameView: View {
 
     private func result(_ frame: Frame, run: URL) -> some View {
         let report = try? JSONDecoder().decode(Report.self, from: Data(contentsOf: run.appending(path: "report.json")))
+        let neutral = frame.displayedStock.isNeutral
+        let currentView = neutral && view == "Negative" ? "Positive" : view
         return VStack(alignment: .leading, spacing: 10) {
-            Picker("Frame view", selection: $view) {
-                ForEach(["Positive", "Negative", "Linear", "Compare"], id: \.self) { Text($0) }
+            Picker("Frame view", selection: Binding(get: { currentView }, set: { view = $0 })) {
+                ForEach(neutral ? ["Positive", "Linear", "Compare"] : ["Positive", "Negative", "Linear", "Compare"], id: \.self) { Text($0) }
             }
             .pickerStyle(.segmented)
-            if view == "Compare" {
+            if currentView == "Compare" {
                 HStack(alignment: .top) {
                     VStack {
                         FrameImage(url: run.appending(path: "linear.jpg"), maxPixels: 720)
@@ -1658,7 +1663,7 @@ private struct FrameView: View {
                 }
                 .font(.caption)
             } else {
-                let name = view == "Negative" ? "negative.jpg" : view == "Linear" ? "linear.jpg" : "scan.heic"
+                let name = currentView == "Negative" ? "negative.jpg" : currentView == "Linear" ? "linear.jpg" : "scan.heic"
                 FrameImage(url: run.appending(path: name), maxPixels: 1450)
                     .frame(maxHeight: 420)
                     .overlay(alignment: .bottomTrailing) {
@@ -1677,7 +1682,7 @@ private struct FrameView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { openPhoto(run.appending(path: name)) }
                     .onLongPressGesture {
-                        if view == "Positive" {
+                        if currentView == "Positive" && !neutral {
                             inspect = CGPoint(x: 0.5, y: 0.5)
                             microscope = true
                         }
@@ -1693,18 +1698,20 @@ private struct FrameView: View {
             .buttonStyle(.bordered)
             .disabled(savingPhoto || frame.savedToPhotos)
             HStack {
-                Button {
-                    inspect = CGPoint(x: 0.5, y: 0.5)
-                    microscope = true
-                } label: {
-                    Label("Microscope", systemImage: "magnifyingglass")
+                if !neutral {
+                    Button {
+                        inspect = CGPoint(x: 0.5, y: 0.5)
+                        microscope = true
+                    } label: {
+                        Label("Microscope", systemImage: "magnifyingglass")
+                    }
                 }
                 Spacer()
                 Menu("Export", systemImage: "square.and.arrow.up") {
                     ShareLink("HEIC scan", item: run.appending(path: "scan.heic"))
                     ShareLink("JPEG scan", item: run.appending(path: "scan.jpg"))
                     ShareLink("TIFF scan", item: run.appending(path: "scan.tiff"))
-                    ShareLink("Negative", item: run.appending(path: "negative.jpg"))
+                    if !neutral { ShareLink("Negative", item: run.appending(path: "negative.jpg")) }
                     ShareLink("Recipe", item: run.appending(path: "recipe.json"))
                 }
             }
@@ -1719,7 +1726,8 @@ private struct FrameView: View {
     }
 
     private func controls(_ frame: Frame) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let neutral = (stocks.first(where: { $0.id == stockID }) ?? frame.stock).isNeutral
+        return VStack(alignment: .leading, spacing: 10) {
             DisclosureGroup("Scan adjustments") {
                 if frame.input != .heic && frame.input != .chart {
                     setting("RAW color", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
@@ -1733,8 +1741,10 @@ private struct FrameView: View {
                         set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
             }
             DisclosureGroup("Development settings") {
-                Picker("Quality", selection: $settings.quality) {
-                    ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
+                if !neutral {
+                    Picker("Quality", selection: $settings.quality) {
+                        ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
+                    }
                 }
                 if frame.input != .video {
                     Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
@@ -1742,11 +1752,13 @@ private struct FrameView: View {
                         ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
                     }
                 }
-                setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
-                setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
-                setting("Temperature", value: $settings.temperature, range: 30...45, stride: 1, unit: "°C")
-                setting("Agitation", value: $settings.agitation, range: 0.5...2, stride: 0.1, unit: "×")
-                Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
+                if !neutral {
+                    setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
+                    setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
+                    setting("Temperature", value: $settings.temperature, range: 30...45, stride: 1, unit: "°C")
+                    setting("Agitation", value: $settings.agitation, range: 0.5...2, stride: 0.1, unit: "×")
+                    Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
+                }
             }
         }
     }

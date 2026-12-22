@@ -14,6 +14,8 @@ struct Stock: Codable, Identifiable, Sendable {
     let dyeDensityGains: [Float]?
     let dyeDensityExponent: Float?
 
+    var isNeutral: Bool { id == "neutral" }
+
     var dyeDensityPower: Float {
         guard let exponent = dyeDensityExponent, exponent.isFinite, exponent > 0 else { return 1 }
         return exponent
@@ -35,6 +37,7 @@ struct Stock: Codable, Identifiable, Sendable {
     }
 
     var cloudRadiusMicrons: Float {
+        guard !isNeutral else { return 0 }
         let layers: Float = silver ? 1 : 3
         let meanAllocatedArea = 864_000_000 * layers / Float(crystals)
         return sqrt(meanAllocatedArea / .pi) * (silver ? 1 : 2.8)

@@ -7,7 +7,7 @@ import Foundation
             throw FilmError.message("Usage: measure RESOURCES [SYNTHETIC_RUN_DIRECTORY]")
         }
 
-        let stocks = try Stock.load(resources: URL(fileURLWithPath: args[0]))
+        let stocks = try Stock.load(resources: URL(fileURLWithPath: args[0])).filter { !$0.isNeutral }
         let primaryXYZ: [(SIMD3<Float>, SIMD3<Float>)] = [
             ([1, 0, 0], [0.4123908, 0.2126390, 0.01933082]),
             ([0, 1, 0], [0.3575843, 0.7151687, 0.1191948]),
