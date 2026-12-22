@@ -1185,13 +1185,10 @@ private struct FrameView: View {
                             .accessibilityLabel("View captured photo")
                         developmentAction(frame)
                     }
+                    resolutionDetails(frame)
                     if library.active != id && frame.state != .queued && frame.originalAvailable {
                         controls(frame)
                     }
-                    Text(frame.input.rawValue + (frame.input == .video
-                        ? " · \((frame.capture.duration ?? 0).formatted(.number.precision(.fractionLength(1)))) s · 24 fps"
-                        : frame.capture.megapixels.map { " · " + $0.formatted(.number.precision(.fractionLength(1))) + " MP" } ?? ""))
-                        .font(.callout.monospaced())
                     Text("ISO \(Int(frame.capture.iso)) · \(frame.capture.seconds.formatted(.number.precision(.fractionLength(4)))) s · ƒ/\(frame.capture.aperture.formatted(.number.precision(.fractionLength(1))))")
                         .font(.caption)
                     Text(frame.capture.lens + " · " + frame.date.formatted())
@@ -1304,6 +1301,38 @@ private struct FrameView: View {
                 .foregroundStyle(.secondary)
             developmentAction(frame)
         }
+    }
+
+    @ViewBuilder private func resolutionDetails(_ frame: Frame) -> some View {
+        if frame.input == .video {
+            Text("\(frame.input.rawValue) · \((frame.capture.duration ?? 0).formatted(.number.precision(.fractionLength(1)))) s · 24 fps")
+                .font(.callout.monospaced())
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(frame.input.rawValue).font(.callout)
+                if let width = frame.capture.pixelWidth, let height = frame.capture.pixelHeight,
+                   width > 0, height > 0 {
+                    LabeledContent("Original capture", value: resolutionLabel(width: width, height: height))
+                }
+                if let finished = frame.finishedID,
+                   let data = try? Data(contentsOf: frame.run(finished, in: library.directory).appending(path: "report.json")),
+                   let report = try? JSONDecoder().decode(Report.self, from: data),
+                   report.width > 0, report.height > 0 {
+                    LabeledContent("Developed scan", value: resolutionLabel(width: report.width, height: report.height))
+                    let zoom = report.capture.digitalZoomFactor ?? 1
+                    Text(zoom > 1.01
+                         ? "3:2 film crop · \(zoom.formatted(.number.precision(.fractionLength(2))))× digital zoom"
+                         : "3:2 film crop")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption.monospacedDigit())
+        }
+    }
+
+    private func resolutionLabel(width: Int, height: Int) -> String {
+        let megapixels = Double(width) * Double(height) / 1_000_000
+        return "\(width) × \(height) · \(megapixels.formatted(.number.precision(.fractionLength(1)))) MP"
     }
 
     private func openPhoto(_ url: URL) {
