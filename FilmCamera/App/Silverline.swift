@@ -1733,6 +1733,14 @@ private struct FrameView: View {
                     setting("RAW color", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
                             set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
                 }
+                if [.bayer, .proRAW, .imported, .hdr, .multiple].contains(frame.input) {
+                    DisclosureGroup("RAW noise reduction") {
+                        noiseReductionControl("Chromatic", amount: $settings.chromaticNoiseReduction)
+                        noiseReductionControl("Luminance", amount: $settings.luminanceNoiseReduction)
+                        Text("Auto uses Apple's image-specific defaults. Manual overrides the selected channel before film development.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("Balance indoor exposure", isOn: Binding(
                     get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
                 setting("Brightness", value: Binding(get: { settings.brightnessEV ?? 0 },
@@ -1832,6 +1840,22 @@ private struct FrameView: View {
             Text("\(name)  \(value.wrappedValue.formatted(.number.precision(.fractionLength(2)))) \(unit)")
                 .font(.caption.monospacedDigit())
             Slider(value: value, in: range, step: stride).accessibilityLabel(name)
+        }
+    }
+
+    private func noiseReductionControl(_ name: String, amount: Binding<Float?>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("\(name) noise", selection: Binding(get: { amount.wrappedValue == nil }, set: { automatic in
+                amount.wrappedValue = automatic ? nil : 0.5
+            })) {
+                Text("Auto").tag(true)
+                Text("Manual").tag(false)
+            }
+            if amount.wrappedValue != nil {
+                setting("\(name) strength", value: Binding(get: { amount.wrappedValue ?? 0.5 },
+                                                           set: { amount.wrappedValue = $0 }),
+                        range: 0...1, stride: 0.05, unit: "")
+            }
         }
     }
 }

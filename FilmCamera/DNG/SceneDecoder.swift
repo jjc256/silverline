@@ -50,7 +50,8 @@ enum SceneDecoder {
         return info
     }
 
-    static func image(url: URL, input: Input, maxLongSide: CGFloat = 4242, rawColor: Float = defaultRawColor) throws -> CIImage {
+    static func image(url: URL, input: Input, maxLongSide: CGFloat = 4242, rawColor: Float = defaultRawColor,
+                      noiseReduction: RAWNoiseReduction = .init()) throws -> CIImage {
         let image: CIImage?
         switch input {
         case .chart:
@@ -60,19 +61,21 @@ enum SceneDecoder {
             guard recipe.layers.count == 2 else { throw FilmError.message("The multiple exposure is incomplete.") }
             let folder = url.deletingLastPathComponent()
             let sources = recipe.layers.indices.map { folder.appending(path: recipe.filename($0)) }
-            return try multiple(sources: sources, recipe: recipe, maximum: maxLongSide, rawColor: rawColor)
+            return try multiple(sources: sources, recipe: recipe, maximum: maxLongSide, rawColor: rawColor,
+                                noiseReduction: noiseReduction)
         case .hdr:
             let recipe = try JSONDecoder().decode(HDRBracket.self, from: Data(contentsOf: url))
             guard recipe.exposures.count == 3 else { throw FilmError.message("The HDR bracket is incomplete.") }
             let folder = url.deletingLastPathComponent()
-            let images = try (0..<3).map { try linearRAW(folder.appending(path: HDRBracket.filename($0))) }
+            let images = try (0..<3).map { try linearRAW(folder.appending(path: HDRBracket.filename($0)),
+                                                        noiseReduction: noiseReduction) }
             let exposures = recipe.exposures.map { $0.seconds * $0.iso }
             let merged = try hdr(images, exposures: exposures)
             return renderedRAW(merged, rawColor: rawColor)
         case .heic:
             image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
         case .bayer, .proRAW, .imported:
-            image = renderedRAW(try linearRAW(url), rawColor: rawColor)
+            image = renderedRAW(try linearRAW(url, noiseReduction: noiseReduction), rawColor: rawColor)
         case .video:
             throw FilmError.message("Video frames are developed frame by frame.")
         }
@@ -82,8 +85,8 @@ enum SceneDecoder {
         return image
     }
 
-    private static func linearRAW(_ url: URL) throws -> CIImage {
-        guard let raw = configuredRAW(url) else {
+    private static func linearRAW(_ url: URL, noiseReduction: RAWNoiseReduction) throws -> CIImage {
+        guard let raw = configuredRAW(url, noiseReduction: noiseReduction) else {
             throw FilmError.message("The system RAW decoder could not open this DNG.")
         }
         // Apple ProRAW stores part of the capture's exposure in its gain table map,
@@ -96,7 +99,7 @@ enum SceneDecoder {
         return image
     }
 
-    private static func configuredRAW(_ url: URL, scale: Float = 1) -> CIRAWFilter? {
+    static func configuredRAW(_ url: URL, scale: Float = 1, noiseReduction: RAWNoiseReduction = .init()) -> CIRAWFilter? {
         guard let raw = CIRAWFilter(imageURL: url) else { return nil }
         raw.scaleFactor = scale
         raw.boostAmount = 0
@@ -106,8 +109,14 @@ enum SceneDecoder {
         raw.exposure = 0
         raw.shadowBias = 0
         raw.localToneMapAmount = 0
-        raw.luminanceNoiseReductionAmount = 0
-        raw.colorNoiseReductionAmount = 0
+        // Unset overrides retain Apple's image-dependent strengths. Apply the
+        // denoising to the sensor image before any RAW color or film rendering.
+        if raw.isLuminanceNoiseReductionSupported, let amount = noiseReduction.luminance, amount.isFinite {
+            raw.luminanceNoiseReductionAmount = min(1, max(0, amount))
+        }
+        if raw.isColorNoiseReductionSupported, let amount = noiseReduction.chromatic, amount.isFinite {
+            raw.colorNoiseReductionAmount = min(1, max(0, amount))
+        }
         raw.sharpnessAmount = 0
         raw.detailAmount = 0
         raw.contrastAmount = 0
@@ -128,7 +137,8 @@ enum SceneDecoder {
         let scale = Float(min(1, 512 / longSide))
         let context = CIContext(options: [.workingColorSpace: linear, .cacheIntermediates: false])
         func pixels(toneMapped: Bool) -> [SIMD4<Float>]? {
-            guard let raw = configuredRAW(url, scale: scale) else { return nil }
+            // Measure the gain table independently of the image's denoising choices.
+            guard let raw = configuredRAW(url, scale: scale, noiseReduction: .disabled) else { return nil }
             raw.localToneMapAmount = toneMapped ? 1 : 0
             guard let image = raw.outputImage, !image.extent.isEmpty, !image.extent.isInfinite else { return nil }
             let width = Int(image.extent.width), height = Int(image.extent.height)
@@ -300,11 +310,13 @@ enum SceneDecoder {
         CIContext(options: [.workingColorSpace: linear]).jpegRepresentation(of: image, colorSpace: display)
     }
 
-    static func multiple(sources: [URL], recipe: MultipleExposure, maximum: CGFloat, rawColor: Float = defaultRawColor) throws -> CIImage {
+    static func multiple(sources: [URL], recipe: MultipleExposure, maximum: CGFloat, rawColor: Float = defaultRawColor,
+                         noiseReduction: RAWNoiseReduction = .init()) throws -> CIImage {
         let images = try zip(sources, recipe.layers).map { url, layer in
             guard layer.input != .multiple, layer.input != .chart, layer.input != .hdr, layer.gain.isFinite,
                   layer.gain > 0, layer.gain <= 2 else { throw FilmError.message("Invalid multiple exposure layer.") }
-            return frame(try image(url: url, input: layer.input, rawColor: rawColor), maxLongSide: maximum, zoom: layer.digitalZoomFactor ?? 1)
+            return frame(try image(url: url, input: layer.input, rawColor: rawColor, noiseReduction: noiseReduction),
+                         maxLongSide: maximum, zoom: layer.digitalZoomFactor ?? 1)
         }
         guard images.count == 2,
               (images[0].extent.width >= images[0].extent.height) == (images[1].extent.width >= images[1].extent.height) else {

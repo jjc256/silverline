@@ -119,9 +119,22 @@ struct Settings: Codable, Sendable {
     var brightnessEV: Float?
     var scanContrast: Float?
     var rawColor: Float?
+    var chromaticNoiseReduction: Float?
+    var luminanceNoiseReduction: Float?
     var scanSize: ScanSize?
     var stabilizeVideo: Bool?
     var videoStabilizationEnabled: Bool { stabilizeVideo ?? true }
+    var rawNoiseReduction: RAWNoiseReduction {
+        RAWNoiseReduction(chromatic: chromaticNoiseReduction, luminance: luminanceNoiseReduction)
+    }
+}
+
+/// Nil retains the RAW decoder's own per-image default for that channel.
+struct RAWNoiseReduction: Sendable {
+    var chromatic: Float? = nil
+    var luminance: Float? = nil
+
+    static let disabled = Self(chromatic: 0, luminance: 0)
 }
 
 enum Input: String, Codable, Sendable {

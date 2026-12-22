@@ -61,7 +61,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 17
+    static let revision = 18
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>
@@ -123,7 +123,8 @@ actor Developer {
             let size = settings.scanSize ?? ScanSize.defaultSize(for: frame.input)
             guard size.supported else { throw FilmError.message("Choose a smaller scan size for this device.") }
             let scene = try SceneDecoder.frame(SceneDecoder.image(url: original, input: frame.input, maxLongSide: CGFloat(size.rawValue),
-                                                                 rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor),
+                                                                 rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor,
+                                                                 noiseReduction: settings.rawNoiseReduction),
                                                maxLongSide: CGFloat(size.rawValue), zoom: frame.capture.digitalZoomFactor ?? 1)
             let developed = try await develop(scene: scene, frame: frame, seed: frame.seed, settings: settings,
                                               tables: frame.stock.isNeutral ? nil : FilmTables(stock: frame.stock, settings: settings),
