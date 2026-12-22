@@ -626,7 +626,8 @@ private final class ZoomOverlay: UIView {
         stack.spacing = 8
         stack.alignment = .center
         addSubview(stack)
-        dial.isUserInteractionEnabled = false
+        dial.isUserInteractionEnabled = true
+        dial.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panDial(_:))))
         dial.isHidden = true
         addSubview(dial)
     }
@@ -634,12 +635,13 @@ private final class ZoomOverlay: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(zoom: CGFloat, minimum: CGFloat, maximum: CGFloat, stops: [CGFloat], enabled: Bool) {
+        let needsButtonUpdate = self.zoom != zoom || self.enabled != enabled || self.stops != stops
         self.zoom = zoom
         self.minimum = minimum
         self.maximum = maximum
         self.enabled = enabled
         if self.stops != stops {
-            finishDrag()
+            dismiss()
             self.stops = stops
             for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
             for (index, stop) in stops.enumerated() {
@@ -658,6 +660,12 @@ private final class ZoomOverlay: UIView {
                 stack.addArrangedSubview(button)
             }
         }
+        if !enabled { dismiss() }
+        if needsButtonUpdate && dial.isHidden { updateButtons() }
+        dial.update(zoom: zoom, minimum: minimum, maximum: maximum, stops: stops)
+    }
+
+    private func updateButtons() {
         let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
         for (index, view) in stack.arrangedSubviews.enumerated() {
             guard let button = view as? UIButton else { continue }
@@ -678,7 +686,6 @@ private final class ZoomOverlay: UIView {
             button.accessibilityValue = selected ? label(zoom, precision: 2) : nil
             button.isSelected = selected
         }
-        dial.update(zoom: zoom, minimum: minimum, maximum: maximum, stops: stops)
         setNeedsLayout()
     }
 
@@ -689,9 +696,9 @@ private final class ZoomOverlay: UIView {
         dial.frame = bounds
     }
 
-    // Only the button row intercepts touches; the rest remains the camera's viewfinder.
+    // An open wheel accepts its own drags. The surrounding preview stays interactive.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        enabled && stack.frame.contains(point)
+        enabled && (dial.isHidden ? stack.frame.contains(point) : dial.frame.contains(point))
     }
 
     @objc private func tap(_ sender: UIButton) {
@@ -706,21 +713,12 @@ private final class ZoomOverlay: UIView {
             guard enabled else { return }
             let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
             let start = button.tag == active ? zoom : stops[button.tag]
-            dragStart = start
-            dragOrigin = gesture.location(in: self)
-            heldDetent = nearestDetent(to: start, within: 0.012)
             dial.isHidden = false
             stack.alpha = 0.05
-            feedback.prepare()
-            change?(start)
+            beginDrag(at: gesture.location(in: self), zoom: start)
+            if start != zoom { change?(start) }
         case .changed, .ended:
-            if let start = dragStart, enabled {
-                let translation = gesture.location(in: self).x - dragOrigin.x
-                let radius = max(108, bounds.width * 0.57)
-                let proposed = min(maximum, max(minimum, start * exp(-translation / (radius * ZoomDial.radiansPerLogUnit))))
-                let next = snapped(proposed)
-                if lastRequested != next { lastRequested = next; change?(next) }
-            }
+            drag(to: gesture.location(in: self))
             if gesture.state == .ended { finishDrag() }
         case .cancelled, .failed:
             finishDrag()
@@ -728,12 +726,50 @@ private final class ZoomOverlay: UIView {
         }
     }
 
+    @objc private func panDial(_ gesture: UIPanGestureRecognizer) {
+        guard enabled, !dial.isHidden else { return }
+        let location = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            beginDrag(at: CGPoint(x: location.x - gesture.translation(in: self).x, y: location.y), zoom: zoom)
+            drag(to: location)
+        case .changed, .ended:
+            drag(to: location)
+            if gesture.state == .ended { finishDrag() }
+        case .cancelled, .failed: finishDrag()
+        default: break
+        }
+    }
+
+    private func beginDrag(at origin: CGPoint, zoom: CGFloat) {
+        dragStart = zoom
+        dragOrigin = origin
+        heldDetent = nearestDetent(to: zoom, within: 0.012)
+        lastRequested = zoom
+        feedback.prepare()
+    }
+
+    private func drag(to location: CGPoint) {
+        guard let start = dragStart, enabled else { return }
+        let translation = location.x - dragOrigin.x
+        let radius = max(108, bounds.width * 0.57)
+        let proposed = min(maximum, max(minimum, start * exp(-translation / (radius * ZoomDial.radiansPerLogUnit))))
+        let next = snapped(proposed)
+        if lastRequested != next { lastRequested = next; change?(next) }
+    }
+
     private func finishDrag() {
         dragStart = nil
         heldDetent = nil
         lastRequested = nil
+    }
+
+    func dismiss() {
+        finishDrag()
+        guard !dial.isHidden else { return }
         dial.isHidden = true
         stack.alpha = 1
+        updateButtons()
     }
 
     private func label(_ value: CGFloat, precision: Int = 1) -> String {
@@ -930,7 +966,10 @@ private struct Finder: UIViewRepresentable {
         var meter: ((CGPoint) -> Void)?
         var lockExposure: (() -> Void)?
         lazy var captureEvent = AVCaptureEventInteraction { [weak self] event in
-            if event.phase == .ended { self?.shutter?() }
+            if event.phase == .ended {
+                self?.zoomControls.dismiss()
+                self?.shutter?()
+            }
         }
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -945,6 +984,7 @@ private struct Finder: UIViewRepresentable {
             applyPreviewRotation()
         }
         @objc func tap(_ gesture: UITapGestureRecognizer) {
+            zoomControls.dismiss()
             let location = gesture.location(in: self)
             meter?(preview.captureDevicePointConverted(fromLayerPoint: preview.convert(location, from: layer)))
             let marker = UIView(frame: CGRect(x: location.x - 19, y: location.y - 19, width: 38, height: 38))
@@ -959,7 +999,7 @@ private struct Finder: UIViewRepresentable {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
         @objc func pinch(_ gesture: UIPinchGestureRecognizer) {
-            if gesture.state == .began { initialZoom = zoom }
+            if gesture.state == .began { zoomControls.dismiss(); initialZoom = zoom }
             if gesture.state == .changed { changeZoom?(initialZoom * gesture.scale) }
         }
 
