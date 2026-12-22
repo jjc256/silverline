@@ -314,32 +314,27 @@ private struct Workbench: View {
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 10) {
-            ForEach(camera.isFront ? camera.lenses.filter { $0.front } : camera.rearLenses) { lens in
-                let active = camera.selected == lens.id
-                let value = Double(active ? camera.zoom : lens.opticalZoom)
-                let label = value.formatted(.number.precision(.fractionLength(0...1))) + "×"
-                Button {
-                    changeZoom(lens.opticalZoom)
-                } label: {
-                    Text(label)
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .foregroundStyle(active ? Color.black : paper)
-                        .background(active ? paper : Color.white.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(lens.name) camera")
-                .accessibilityValue(label)
-                .accessibilityAddTraits(active ? .isSelected : [])
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: changeZoom(camera.zoom * 1.2)
-                    case .decrement: changeZoom(camera.zoom / 1.2)
-                    @unknown default: break
+        VStack(spacing: 2) {
+            ZoomWheel(zoom: camera.zoom, minimum: camera.minimumZoom, maximum: camera.maximumZoom,
+                      detents: camera.zoomDetents, enabled: camera.canAdjustZoom, change: changeZoom)
+            HStack(spacing: 10) {
+                ForEach(camera.zoomDetents, id: \.self) { level in
+                    let active = abs(log(camera.zoom / level)) < 0.025
+                    let label = Double(level).formatted(.number.precision(.fractionLength(0...1))) + "×"
+                    Button {
+                        changeZoom(level)
+                    } label: {
+                        Text(label)
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 38)
+                            .foregroundStyle(active ? Color.black : paper)
+                            .background(active ? paper : Color.white.opacity(0.12), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Zoom to \(label)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .disabled(!camera.canAdjustZoom)
                 }
-                .disabled(camera.busy || camera.recording)
             }
         }
         .frame(maxWidth: .infinity)
@@ -359,7 +354,7 @@ private struct Workbench: View {
                     if !landscape { cameraHeading }
                     viewfinder(landscape: landscape)
                 }
-                cameraControls
+                cameraControls(landscape: landscape)
                     .frame(width: landscape ? min(350, geometry.size.width * 0.48) : nil)
             }
         }
@@ -437,8 +432,8 @@ private struct Workbench: View {
         }
     }
 
-    private var cameraControls: some View {
-        VStack(spacing: 12) {
+    private func cameraControls(landscape: Bool) -> some View {
+        VStack(spacing: landscape ? 5 : 12) {
             if camera.input != nil {
                 zoomControls
                 HStack(alignment: .center) {
@@ -632,6 +627,122 @@ private struct Histogram: View {
                                          width: max(1, step - 1), height: height)), with: .color(amber))
             }
         }
+    }
+}
+
+/// A logarithmic zoom scale keeps equal relative changes the same distance apart.
+/// Lens stops hold until the finger moves far enough to break the detent.
+private struct ZoomWheel: View {
+    let zoom, minimum, maximum: CGFloat
+    let detents: [CGFloat]
+    let enabled: Bool
+    let change: (CGFloat) -> Void
+    @State private var dragStart: CGFloat?
+    @State private var heldDetent: CGFloat?
+    @State private var lastRequested: CGFloat?
+    private let pointsPerLogUnit: CGFloat = 118
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(label(zoom, precision: 2))
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(amber)
+            Canvas { context, size in
+                let center = size.width / 2
+                let tickStep = log(CGFloat(2)) / 8
+                let lower = Int(floor(log(minimum) / tickStep))
+                let upper = Int(ceil(log(maximum) / tickStep))
+                func position(_ value: CGFloat) -> CGFloat {
+                    center + log(value / zoom) * pointsPerLogUnit
+                }
+                func baseline(_ x: CGFloat) -> CGFloat {
+                    22 + 10 * pow((x - center) / max(center, 1), 2)
+                }
+                for index in lower...upper {
+                    let value = exp(CGFloat(index) * tickStep)
+                    guard value >= minimum, value <= maximum,
+                          !detents.contains(where: { abs(log(value / $0)) < tickStep * 0.45 }) else { continue }
+                    let x = position(value)
+                    guard x >= 0, x <= size.width else { continue }
+                    let y = baseline(x)
+                    var tick = Path()
+                    tick.move(to: CGPoint(x: x, y: y))
+                    tick.addLine(to: CGPoint(x: x, y: y + 8))
+                    context.stroke(tick, with: .color(paper.opacity(0.45)), lineWidth: 1)
+                }
+                for stop in detents {
+                    let x = position(stop)
+                    guard x >= 0, x <= size.width else { continue }
+                    let y = baseline(x)
+                    var tick = Path()
+                    tick.move(to: CGPoint(x: x, y: y - 4))
+                    tick.addLine(to: CGPoint(x: x, y: y + 10))
+                    context.stroke(tick, with: .color(paper), lineWidth: 1.5)
+                    context.draw(Text(label(stop)).font(.caption2.monospacedDigit()).foregroundStyle(paper),
+                                 at: CGPoint(x: x, y: y - 12))
+                }
+                var marker = Path()
+                marker.move(to: CGPoint(x: center, y: 16))
+                marker.addLine(to: CGPoint(x: center, y: 37))
+                context.stroke(marker, with: .color(amber), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            }
+            .frame(height: 45)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 64)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                guard enabled else { return }
+                if dragStart == nil {
+                    dragStart = zoom
+                    heldDetent = nearestDetent(to: zoom, within: 0.012)
+                }
+                let proposed = clamped((dragStart ?? zoom) * exp(-value.translation.width / pointsPerLogUnit))
+                let next = snapped(proposed)
+                if lastRequested != next {
+                    lastRequested = next
+                    change(next)
+                }
+            }
+            .onEnded { _ in
+                dragStart = nil
+                heldDetent = nil
+                lastRequested = nil
+            })
+        .opacity(enabled ? 1 : 0.45)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Zoom wheel")
+        .accessibilityValue(label(zoom, precision: 2))
+        .accessibilityHint("Swipe up or down to adjust zoom")
+        .accessibilityAdjustableAction { direction in
+            guard enabled else { return }
+            switch direction {
+            case .increment: change(clamped(detents.first(where: { $0 > zoom * 1.01 }) ?? zoom * 1.15))
+            case .decrement: change(clamped(detents.last(where: { $0 < zoom / 1.01 }) ?? zoom / 1.15))
+            @unknown default: break
+            }
+        }
+    }
+
+    private func label(_ value: CGFloat, precision: Int = 1) -> String {
+        Double(value).formatted(.number.precision(.fractionLength(0...precision))) + "×"
+    }
+
+    private func clamped(_ value: CGFloat) -> CGFloat { min(maximum, max(minimum, value)) }
+
+    private func nearestDetent(to value: CGFloat, within tolerance: CGFloat) -> CGFloat? {
+        let nearest = detents.min { abs(log(value / $0)) < abs(log(value / $1)) }
+        return nearest.flatMap { abs(log(value / $0)) <= tolerance ? $0 : nil }
+    }
+
+    private func snapped(_ value: CGFloat) -> CGFloat {
+        if let heldDetent, abs(log(value / heldDetent)) < 0.075 { return heldDetent }
+        let next = nearestDetent(to: value, within: 0.04)
+        if let next, next != heldDetent { UISelectionFeedbackGenerator().selectionChanged() }
+        heldDetent = next
+        return next ?? value
     }
 }
 

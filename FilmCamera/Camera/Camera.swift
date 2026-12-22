@@ -46,6 +46,15 @@ struct Shot: Sendable {
     var isFront: Bool { lenses.first { $0.id == selected }?.front == true }
     var minimumZoom: CGFloat { isFront ? 1 : rearLenses.first?.opticalZoom ?? 1 }
     var maximumZoom: CGFloat { isFront ? 3 : max(3, (rearLenses.last?.opticalZoom ?? 1) * 3) }
+    var canAdjustZoom: Bool { input != nil && (!busy || zooming) && !recording }
+    var zoomDetents: [CGFloat] {
+        var levels = isFront ? [CGFloat(1)] : rearLenses.map(\.opticalZoom)
+        if !isFront, minimumZoom <= 2, maximumZoom >= 2,
+           !levels.contains(where: { abs($0 - 2) < 0.05 }) {
+            levels.append(2)
+        }
+        return levels.sorted()
+    }
     var cropFactor: CGFloat {
         let optical = lenses.first { $0.id == selected }?.opticalZoom ?? 1
         return max(1, zoom / optical)
