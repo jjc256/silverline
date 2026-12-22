@@ -43,6 +43,17 @@ A recording develops later, frame by frame, through the same film engine, at Equ
 
 The packed layout was measured from real frames. The packing is MIPI-style: in each 3 bytes, the high bytes of two samples are followed by a byte holding their low nibbles. The decoder uses the buffer’s camera-to-XYZ matrix and GainFactor; the as-shot white balance factors are retained as metadata. ProRes RAW itself cannot be recorded to internal storage.
 
+## Storage and Photos
+
+Redeveloping a frame replaces its previous development. Silverline keeps only the latest finished development, plus one in progress so it can resume.
+
+Use **Free up space** in the Light Table menu to store frames in Photos and in any cloud backup of Photos. It works in two steps: first save copies to Photos, then remove the local files.
+
+- **Developments:** a removed development keeps a thumbnail, its stock and its settings. Redevelop to bring back the full files.
+- **Originals:** Bayer DNG, ProRAW, imported DNG and HEIC originals can be removed after saving. Before deleting each original, Silverline downloads the copy from Photos and checks that it matches byte for byte. Use **Restore original from Photos** on the frame to develop it again. If the saved photo has been replaced, for example by a copy downloaded again from a cloud backup, Silverline asks you to choose it.
+- **What stays on the iPhone:** HDR brackets, multiple exposures and Bayer videos need files that Photos can't store.
+- **Importing:** **Import RAW from Photos** adds RAW photos as new frames. A photo that is a removed Silverline original returns to its own frame.
+
 ## Film stocks
 
 Start with **Daybreak 200** for general photos, then redevelop the same capture with another stock to compare.
@@ -76,6 +87,8 @@ xcrun --sdk macosx swiftc -swift-version 6 -O -parse-as-library -o /tmp/BayerVid
   FilmCamera/Video/BayerVideo.swift FilmCamera/LightTable/Library.swift Tests/BayerVideoCheck.swift
 /tmp/BayerVideoCheck FilmCamera/Resources
 ```
+
+`Tests/PhotosArchiveCheck.swift` builds the same way. It checks that originals and developments are removed only after saving, stay removed across relaunches, block development until restored, and restore byte for byte. `Tests/MultipleExposureCheck.swift` also covers the development cleanup.
 
 To test on the device, launch a Debug build with `--video-selftest` and `SILVERLINE_TEST_RUN=<id>`. The app captures a Bayer DNG reference, records 3 seconds into a fixture library and develops the video, optionally limited by `SILVERLINE_VIDEO_MAX_FRAMES`. It writes `video-selftest.json` with each step's result and saves the still as `reference.dng`.
 

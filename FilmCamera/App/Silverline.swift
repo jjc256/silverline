@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import PhotosUI
 @preconcurrency import Photos
 import CryptoKit
 import SwiftUI
@@ -148,15 +149,7 @@ private struct Workbench: View {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard size > 0, size <= 250_000_000 else {
-                    throw FilmError.message("Choose a DNG smaller than 250 MB.")
-                }
-                try library.checkStorage(Int64(size) + 80_000_000)
-                var info = try SceneDecoder.importInfo(url: url)
-                info.lens = "Imported DNG"
-                try library.capture(data: Data(contentsOf: url, options: .mappedIfSafe), preview: nil,
-                                    input: .imported, info: info, stock: stock)
+                try library.importDNG(url, stock: stock)
             } catch { library.notice = error.localizedDescription }
         }
         .alert("Silverline", isPresented: Binding(get: { library.notice != nil },
@@ -770,6 +763,9 @@ private struct LightTable: View {
     @State private var confirmingDeletion = false
     @State private var showCombine = false
     @State private var secondEV: Float = 0
+    @State private var pickingPhotos = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var freeingSpace = false
 
     private var pair: [Frame] {
         library.frames.filter { selection.contains($0.id) }.sorted { $0.date < $1.date }
@@ -782,7 +778,11 @@ private struct LightTable: View {
                 Spacer()
                 Menu {
                     Button("Add test frame", action: addChart)
-                    Button("Import DNG", action: importDNG)
+                    Button("Import DNG from Files", systemImage: "folder", action: importDNG)
+                    Button("Import RAW from Photos", systemImage: "photo.on.rectangle") { pickingPhotos = true }
+                        .disabled(library.photosCheckProgress != nil)
+                    Button("Free up space", systemImage: "externaldrive.badge.minus") { freeingSpace = true }
+                        .disabled(library.photosCheckProgress != nil)
                     Button("Check previous Photos saves", systemImage: "checkmark.photo") {
                         Task { _ = await PhotosExport.checkPreviousSaves(library: library) }
                     }
@@ -866,7 +866,7 @@ private struct LightTable: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selection.isEmpty)
-                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video }) {
+                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video && $0.originalAvailable }) {
                     Button("Multiple exposure", systemImage: "square.on.square") {
                         secondEV = 0
                         showCombine = true
@@ -881,6 +881,18 @@ private struct LightTable: View {
             }
         }
         .padding(18)
+        .photosPicker(isPresented: $pickingPhotos, selection: $pickedPhotos, maxSelectionCount: 20,
+                      matching: .images, photoLibrary: .shared())
+        .onChange(of: pickedPhotos) { _, items in
+            let ids = items.compactMap(\.itemIdentifier)
+            guard !ids.isEmpty, let stock = stocks.first else { return }
+            pickedPhotos = []
+            Task { await PhotosArchive.importAssets(ids, library: library, stock: stock) }
+        }
+        .sheet(isPresented: $freeingSpace) {
+            FreeSpaceView(library: library)
+                .presentationDetents([.large])
+        }
         .sheet(isPresented: $showCombine) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Multiple exposure").font(.system(.title, design: .serif))
@@ -932,13 +944,14 @@ private struct LightTable: View {
                 deletion = []
             }
         } message: {
-            Text("This permanently removes the original capture and its developments from Silverline.")
+            Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
         }
     }
 
     private func tile(_ frame: Frame) -> some View {
-        let preview = frame.finishedID.map { frame.run($0, in: library.directory).appending(path: "scan.heic") }
-            ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
+        let preview = frame.finishedID.map {
+            frame.run($0, in: library.directory).appending(path: frame.scanArchived ? Library.thumbnailName : "scan.heic")
+        } ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
         return VStack(alignment: .leading, spacing: 5) {
             FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
                 .frame(height: 108)
@@ -950,8 +963,11 @@ private struct LightTable: View {
             }
             Text(frame.state.rawValue).foregroundStyle(.secondary)
             if frame.savedToPhotos {
-                Label("Saved to Photos", systemImage: "checkmark.circle.fill")
+                Label(frame.scanArchived ? "Scan in Photos" : "Saved to Photos", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(amber)
+            }
+            if !frame.originalAvailable {
+                Label("Original in Photos", systemImage: "icloud")
             }
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
@@ -1138,6 +1154,8 @@ private struct FrameView: View {
     @State private var microscope = false
     @State private var confirmingDelete = false
     @State private var savingPhoto = false
+    @State private var choosingOriginal = false
+    @State private var chosenOriginal: PhotosPickerItem?
 
     var body: some View {
         ScrollView {
@@ -1150,7 +1168,9 @@ private struct FrameView: View {
                     }
                     Text(frame.state.rawValue).font(.subheadline).foregroundStyle(.secondary)
                     if let error = frame.error { Text(error).foregroundStyle(.secondary) }
-                    if let runID = frame.finishedID, frame.input == .video {
+                    if let runID = frame.finishedID, frame.scanArchived {
+                        archivedResult(frame, run: frame.run(runID, in: library.directory))
+                    } else if let runID = frame.finishedID, frame.input == .video {
                         videoResult(frame, run: frame.run(runID, in: library.directory))
                     } else if let runID = frame.finishedID {
                         result(frame, run: frame.run(runID, in: library.directory))
@@ -1165,7 +1185,7 @@ private struct FrameView: View {
                             .accessibilityLabel("View captured photo")
                         developmentAction(frame)
                     }
-                    if library.active != id && frame.state != .queued {
+                    if library.active != id && frame.state != .queued && frame.originalAvailable {
                         controls(frame)
                     }
                     Text(frame.input.rawValue + (frame.input == .video
@@ -1191,11 +1211,12 @@ private struct FrameView: View {
                                           frame.folder(in: library.directory).appending(path: VideoRecipe.filename)]) {
                             Label("Export log video and calibration", systemImage: "square.and.arrow.up")
                         }
-                    } else if frame.input != .chart && frame.input != .multiple {
+                    } else if frame.input != .chart && frame.input != .multiple && frame.originalAvailable {
                         ShareLink(item: frame.original(in: library.directory)) {
                             Label("Export original \(frame.input.fileExtension.uppercased())", systemImage: "square.and.arrow.up")
                         }
                     }
+                    if frame.originalCanBeArchived { originalStorage(frame) }
                     Button("Delete frame", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                         .disabled(library.active == id || savingPhoto)
                 }
@@ -1230,7 +1251,58 @@ private struct FrameView: View {
                 } catch { library.notice = error.localizedDescription }
             }
         } message: {
-            Text("This permanently removes the original capture and its developments from Silverline.")
+            Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
+        }
+        .photosPicker(isPresented: $choosingOriginal, selection: $chosenOriginal, matching: .images, photoLibrary: .shared())
+        .onChange(of: chosenOriginal) { _, item in
+            guard let assetID = item?.itemIdentifier,
+                  let frame = library.frames.first(where: { $0.id == id }) else { return }
+            chosenOriginal = nil
+            Task {
+                do { try await PhotosArchive.restoreOriginal(frame, fromAsset: assetID, library: library) }
+                catch { library.notice = error.localizedDescription }
+            }
+        }
+    }
+
+    @ViewBuilder private func originalStorage(_ frame: Frame) -> some View {
+        if !frame.originalAvailable {
+            Button("Restore original from Photos", systemImage: "arrow.down.circle") { restoreOriginal(frame) }
+                .disabled(library.photosCheckProgress != nil)
+        } else if frame.originalSavedToPhotos {
+            Label("Original saved to Photos", systemImage: "checkmark.circle")
+                .foregroundStyle(.secondary)
+        } else {
+            Button("Save original \(frame.input.fileExtension.uppercased()) to Photos", systemImage: "photo.badge.arrow.down") {
+                Task { await PhotosArchive.saveOriginals([frame], library: library) }
+            }
+            .disabled(library.photosCheckProgress != nil)
+        }
+    }
+
+    private func restoreOriginal(_ frame: Frame) {
+        Task {
+            do {
+                if try await !PhotosArchive.restoreOriginal(frame, library: library) {
+                    library.notice = "The saved original is no longer in Photos. Choose it again, for example after downloading it from your cloud backup."
+                    choosingOriginal = true
+                }
+            } catch { library.notice = error.localizedDescription }
+        }
+    }
+
+    private func archivedResult(_ frame: Frame, run: URL) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            FrameImage(url: run.appending(path: Library.thumbnailName), maxPixels: 900,
+                       fallback: frame.input == .video ? "video" : "film")
+                .frame(minHeight: 180, maxHeight: 420)
+                .frame(maxWidth: .infinity)
+                .background(.black)
+            Label("The full \(frame.input == .video ? "film" : "scan") is in Photos. Redevelop to bring it back here.",
+                  systemImage: "checkmark.circle")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            developmentAction(frame)
         }
     }
 
@@ -1271,7 +1343,9 @@ private struct FrameView: View {
             do {
                 let captureDate = frame.input == .video ? frame.date
                     : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
-                try await PhotosExport.save(url, captureDate: captureDate, video: video)
+                try await library.withRetainedDevelopment(frame: frame.id, run: run) {
+                    try await PhotosExport.save(url, captureDate: captureDate, video: video)
+                }
                 do { try library.recordPhotosSave(frame: frame.id, run: run) }
                 catch { library.notice = "Saved to Photos, but the saved status could not be recorded: \(error.localizedDescription)" }
             } catch { library.notice = error.localizedDescription }
@@ -1399,6 +1473,10 @@ private struct FrameView: View {
                 ProgressBlock(progress: progress)
             }
             Button("Cancel development") { library.cancelActive() }.buttonStyle(.bordered)
+        } else if !frame.originalAvailable {
+            Text("The original is stored in Photos. Restore it to develop this frame again.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         } else if frame.state != .queued {
             let selected = stocks.first(where: { $0.id == stockID }) ?? frame.stock
             let layout = dynamicTypeSize.isAccessibilitySize
@@ -1462,7 +1540,7 @@ private struct FrameView: View {
     }
 }
 
-private enum PhotosExport {
+enum PhotosExport {
     struct CheckSummary: Codable, Sendable {
         var eligible = 0
         var matched = 0

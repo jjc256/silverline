@@ -1,5 +1,7 @@
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 enum FrameState: String, Codable, Sendable {
     case captured = "Undeveloped"
@@ -24,14 +26,31 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var finishedStock: Stock?
     var settings = Settings()
     var error: String?
+    /// PhotoKit identifier of this frame's original, once saved to Photos.
+    private(set) var originalAssetID: String?
+    /// The original was removed from the library and lives only in Photos.
+    private(set) var originalArchived: Bool?
+    /// A development whose full-size files were removed after saving it to Photos.
+    private(set) var archivedRunID: UUID?
 
     var displayedStock: Stock { finishedStock ?? stock }
     var savedToPhotos: Bool { finishedID != nil && savedRunID == finishedID }
+    var originalAvailable: Bool { originalArchived != true }
+    var originalSavedToPhotos: Bool { originalAssetID != nil }
+    /// The latest scan is kept only as a thumbnail; the full scan is in Photos.
+    var scanArchived: Bool { finishedID != nil && archivedRunID == finishedID }
+    /// Single-file originals that Photos stores as-is. Brackets, composites and
+    /// log video need sidecar files that Photos can't keep.
+    var originalCanBeArchived: Bool { [.bayer, .proRAW, .imported, .heic].contains(input) }
 
     mutating func recordPhotosSave(_ run: UUID) {
         guard finishedID == run else { return }
         savedRunID = run
     }
+
+    mutating func recordOriginalSave(_ assetID: String) { originalAssetID = assetID }
+    mutating func markOriginalArchived(_ archived: Bool) { originalArchived = archived ? true : nil }
+    mutating func markDevelopmentArchived(_ run: UUID) { archivedRunID = run }
 
     mutating func preservePhotosSave(from current: Frame) {
         savedRunID = current.savedRunID
@@ -68,6 +87,7 @@ struct Frame: Codable, Identifiable, Sendable {
     let directory: URL
     private let developer = Developer()
     private var task: Task<Void, Never>?
+    private var retainedRuns: [UUID: Int] = [:]
     private let files = FileManager.default
 
     init(directory: URL) {
@@ -109,6 +129,9 @@ struct Frame: Codable, Identifiable, Sendable {
                         try Self.persist(frame, at: manifest)
                     }
                     frames.append(frame)
+                    if UUID(uuidString: folder.lastPathComponent) == frame.id {
+                        removeObsoleteDevelopments(for: frame)
+                    }
                 } catch {
                     notice = "A frame record could not be read. Its original remains in the library."
                 }
@@ -188,7 +211,7 @@ struct Frame: Codable, Identifiable, Sendable {
     @discardableResult
     func combine(_ selected: [Frame], secondEV: Float, stock: Stock) throws -> Frame {
         guard selected.count == 2, selected[0].id != selected[1].id,
-              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video }) else {
+              selected.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video && $0.originalAvailable }) else {
             throw FilmError.message("Choose two original photos for a multiple exposure.")
         }
         let recipe = MultipleExposure(layers: [
@@ -211,6 +234,10 @@ struct Frame: Codable, Identifiable, Sendable {
     func enqueue(_ ids: [UUID], settings: Settings? = nil, stock: Stock? = nil, restart: Bool = false) {
         for id in ids {
             guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing else { continue }
+            guard frame.originalAvailable else {
+                notice = "Restore the original from Photos before developing this frame again."
+                continue
+            }
             if restart || settings != nil || stock != nil || frame.state == .developed {
                 frame.runID = nil
             }
@@ -229,6 +256,133 @@ struct Frame: Codable, Identifiable, Sendable {
         guard var frame = frames.first(where: { $0.id == id }), frame.finishedID == run else { return }
         frame.recordPhotosSave(run)
         try save(frame)
+    }
+
+    /// Keep an exported scan available until PhotoKit has finished reading it.
+    func withRetainedDevelopment(frame id: UUID, run: UUID,
+                                 _ operation: @MainActor () async throws -> Void) async rethrows {
+        retainedRuns[run, default: 0] += 1
+        defer {
+            if retainedRuns[run] == 1 { retainedRuns.removeValue(forKey: run) }
+            else { retainedRuns[run, default: 0] -= 1 }
+            if let frame = frames.first(where: { $0.id == id }) {
+                removeObsoleteDevelopments(for: frame)
+            }
+        }
+        try await operation()
+    }
+
+    // MARK: Photos as storage
+
+    /// Imports a RAW file as a new frame.
+    @discardableResult
+    func importDNG(_ url: URL, stock: Stock) throws -> Frame {
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 250_000_000 else { throw FilmError.message("Choose a DNG smaller than 250 MB.") }
+        try checkStorage(Int64(size) + 80_000_000)
+        var info = try SceneDecoder.importInfo(url: url)
+        info.lens = "Imported DNG"
+        return try capture(data: Data(contentsOf: url, options: .mappedIfSafe), preview: nil,
+                           input: .imported, info: info, stock: stock)
+    }
+
+    func recordOriginalSave(frame id: UUID, assetID: String) throws {
+        guard var frame = frames.first(where: { $0.id == id }), frame.originalAvailable else { return }
+        frame.recordOriginalSave(assetID)
+        try save(frame)
+    }
+
+    /// Removes the original once the caller has verified the copy in Photos.
+    /// The frame keeps its preview, latest scan, stock and settings.
+    func archiveOriginal(frame id: UUID) throws {
+        guard var frame = frames.first(where: { $0.id == id }) else { return }
+        guard frame.originalCanBeArchived, frame.originalSavedToPhotos, frame.originalAvailable else {
+            throw FilmError.message("Save this original to Photos first.")
+        }
+        guard active != id, frame.state != .developing, frame.state != .queued else {
+            throw FilmError.message("Wait for development to finish before removing the original.")
+        }
+        // Commit the manifest first so an interruption never leaves a frame
+        // whose record claims a local original that is gone.
+        frame.markOriginalArchived(true)
+        try save(frame)
+        try? files.removeItem(at: frame.original(in: directory))
+    }
+
+    /// Puts an original back from a file the caller fetched from Photos.
+    func restoreOriginal(frame id: UUID, from file: URL, assetID: String?) throws {
+        guard var frame = frames.first(where: { $0.id == id }), !frame.originalAvailable else { return }
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0 else { throw FilmError.message("The original from Photos is empty.") }
+        try checkStorage(Int64(size) + 20_000_000)
+        let destination = frame.original(in: directory)
+        let staged = frame.folder(in: directory).appending(path: ".restoring-\(destination.lastPathComponent)")
+        try? files.removeItem(at: staged)
+        try files.copyItem(at: file, to: staged)
+        _ = try files.replaceItemAt(destination, withItemAt: staged)
+        frame.markOriginalArchived(false)
+        if let assetID { frame.recordOriginalSave(assetID) }
+        try save(frame)
+    }
+
+    /// Bytes of each archivable item, for the free-space summary.
+    func developmentBytes(_ frame: Frame) -> Int64 {
+        guard let run = frame.finishedID, !frame.scanArchived else { return 0 }
+        return Self.bytes(in: frame.run(run, in: directory))
+    }
+
+    func originalBytes(_ frame: Frame) -> Int64 {
+        guard frame.originalAvailable else { return 0 }
+        return Int64((try? frame.original(in: directory).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    }
+
+    /// Replaces a development saved to Photos with a thumbnail and its recipe.
+    /// Redeveloping recreates the full files from the original.
+    func archiveDevelopment(frame id: UUID) throws {
+        guard var frame = frames.first(where: { $0.id == id }), let runID = frame.finishedID else { return }
+        guard frame.savedToPhotos, !frame.scanArchived else {
+            throw FilmError.message("Save this development to Photos first.")
+        }
+        guard active != id, frame.state != .developing, frame.state != .queued, retainedRuns[runID] == nil else {
+            throw FilmError.message("Wait for development to finish before removing it.")
+        }
+        let run = frame.run(runID, in: directory)
+        let source = ["scan.heic", "scan.jpg", "linear.jpg"].map { run.appending(path: $0) }
+            .first { files.fileExists(atPath: $0.path) }
+        if let source, let thumbnail = Self.thumbnail(of: source, maximum: 900) {
+            try thumbnail.write(to: run.appending(path: Self.thumbnailName), options: .atomic)
+        }
+        frame.markDevelopmentArchived(runID)
+        try save(frame)
+        let keep: Set<String> = [Self.thumbnailName, "report.json", "recipe.json"]
+        for child in (try? files.contentsOfDirectory(at: run, includingPropertiesForKeys: nil)) ?? []
+        where !keep.contains(child.lastPathComponent) {
+            try? files.removeItem(at: child)
+        }
+    }
+
+    static let thumbnailName = "thumbnail.jpg"
+
+    private static func thumbnail(of url: URL, maximum: Int) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maximum
+              ] as CFDictionary) else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
+    }
+
+    private static func bytes(in folder: URL) -> Int64 {
+        guard let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in items {
+            total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
     }
 
     func delete(_ id: UUID) throws {
@@ -326,6 +480,29 @@ struct Frame: Codable, Identifiable, Sendable {
     private func save(_ frame: Frame) throws {
         try Self.persist(frame, at: frame.folder(in: directory).appending(path: "frame.json"))
         if let index = frames.firstIndex(where: { $0.id == frame.id }) { frames[index] = frame }
+        removeObsoleteDevelopments(for: frame)
+    }
+
+    /// The manifest is committed before cleanup, so an interruption cannot remove the last completed scan.
+    private func removeObsoleteDevelopments(for frame: Frame) {
+        guard !frame.originalAvailable || files.fileExists(atPath: frame.original(in: directory).path) else { return }
+        if let finished = frame.finishedID,
+           !files.fileExists(atPath: frame.run(finished, in: directory).path) { return }
+        let keep = Set([frame.finishedID, frame.runID].compactMap { $0 })
+        do {
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            let children = try files.contentsOfDirectory(at: frame.folder(in: directory),
+                                                         includingPropertiesForKeys: Array(keys))
+            for child in children {
+                guard let run = UUID(uuidString: child.lastPathComponent),
+                      !keep.contains(run), retainedRuns[run] == nil else { continue }
+                let properties = try child.resourceValues(forKeys: keys)
+                guard properties.isDirectory == true, properties.isSymbolicLink != true else { continue }
+                try files.removeItem(at: child)
+            }
+        } catch {
+            notice = "Could not remove an obsolete development: \(error.localizedDescription)"
+        }
     }
 
     private static func persist(_ frame: Frame, at address: URL) throws {

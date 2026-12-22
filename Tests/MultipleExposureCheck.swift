@@ -55,23 +55,42 @@ import Foundation
         // Save status is durable and applies to the exported development ID.
         var developed = composite
         let firstRun = UUID(), nextRun = UUID()
+        let obsoleteRun = UUID(), pendingRun = UUID()
+        let files = FileManager.default
+        for run in [obsoleteRun, firstRun, pendingRun] {
+            let folder = developed.run(run, in: directory)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1, 2, 3]).write(to: folder.appending(path: "scan.heic"))
+        }
         developed.finishDevelopment(firstRun)
+        developed.runID = pendingRun
+        developed.state = .paused
         let manifest = developed.folder(in: directory).appending(path: "frame.json")
         try JSONEncoder().encode(developed).write(to: manifest, options: .atomic)
         let reloaded = Library(directory: directory)
+        precondition(!files.fileExists(atPath: developed.run(obsoleteRun, in: directory).path))
+        precondition(files.fileExists(atPath: developed.run(firstRun, in: directory).path))
+        precondition(files.fileExists(atPath: developed.run(pendingRun, in: directory).path))
+        precondition(files.fileExists(atPath: developed.original(in: directory).path))
         precondition(reloaded.frames.first?.savedToPhotos == false)
         try reloaded.recordPhotosSave(frame: composite.id, run: firstRun)
         let reopened = Library(directory: directory)
         precondition(reopened.frames.first?.savedToPhotos == true)
         var replacement = reopened.frames.first!
+        try files.createDirectory(at: replacement.run(nextRun, in: directory), withIntermediateDirectories: true)
+        replacement.runID = nextRun
         replacement.finishDevelopment(nextRun)
         precondition(!replacement.savedToPhotos)
         try JSONEncoder().encode(replacement).write(to: manifest, options: .atomic)
         let latest = Library(directory: directory)
+        precondition(!files.fileExists(atPath: replacement.run(firstRun, in: directory).path))
+        precondition(!files.fileExists(atPath: replacement.run(pendingRun, in: directory).path))
+        precondition(files.fileExists(atPath: replacement.run(nextRun, in: directory).path))
+        precondition(files.fileExists(atPath: replacement.original(in: directory).path))
         try latest.recordPhotosSave(frame: composite.id, run: firstRun)
         precondition(latest.frames.first?.savedToPhotos == false)
         try latest.recordPhotosSave(frame: composite.id, run: nextRun)
         precondition(Library(directory: directory).frames.first?.savedToPhotos == true)
-        print("Passed: linear multiple exposure, adjustable weighting, thumbnail, source deletion independence, and per-development Photos save status.")
+        print("Passed: linear multiple exposure, adjustable weighting, thumbnail, source deletion independence, per-development Photos save status, and obsolete development cleanup.")
     }
 }
