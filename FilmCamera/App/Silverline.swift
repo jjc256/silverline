@@ -386,6 +386,8 @@ private struct Workbench: View {
                     Finder(hardware: camera.hardware, lensID: camera.selected,
                            captureEnabled: (camera.canCapture || camera.recording) && !camera.busy && !recordingTransition && !showingManual,
                            zoom: camera.zoom, cropFactor: camera.cropFactor,
+                           zoomMinimum: camera.minimumZoom, zoomMaximum: camera.maximumZoom,
+                           zoomDetents: camera.zoomDetents, zoomEnabled: camera.canAdjustZoom && !recordingTransition,
                            changeZoom: changeZoom, shutter: takePhoto,
                            meter: { camera.aim($0, manual: manual) },
                            lockExposure: { if !manual { camera.toggleExposureLock() } })
@@ -400,14 +402,6 @@ private struct Workbench: View {
                 }
             }
             .frame(width: width, height: height)
-            .overlay(alignment: .bottom) {
-                if camera.input != nil {
-                    ZoomWheel(zoom: camera.zoom, minimum: camera.minimumZoom, maximum: camera.maximumZoom,
-                              detents: camera.zoomDetents, width: width,
-                              enabled: camera.canAdjustZoom && !recordingTransition, change: changeZoom)
-                        .padding(.bottom, 10)
-                }
-            }
             .clipped()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -610,164 +604,236 @@ private struct Histogram: View {
     }
 }
 
-/// A press on a zoom stop reveals a circular scale; dragging rotates it past the fixed pointer.
-private struct ZoomWheel: View {
-    let zoom, minimum, maximum: CGFloat
-    let detents: [CGFloat]
-    let width: CGFloat
-    let enabled: Bool
-    let change: (CGFloat) -> Void
-    @GestureState private var holding = false
-    @State private var dragStart: CGFloat?
-    @State private var heldDetent: CGFloat?
-    @State private var lastRequested: CGFloat?
-    private var radius: CGFloat { max(108, width * 0.57) }
-    private let radiansPerLogUnit: CGFloat = 0.84
-    private var activeStop: CGFloat? { detents.last(where: { $0 <= zoom + 0.001 }) ?? detents.first }
+/// UIKit owns the zoom controls and their gestures alongside the camera preview.
+private final class ZoomOverlay: UIView {
+    private let stack = UIStackView()
+    private let dial = ZoomDial()
+    private let feedback = UISelectionFeedbackGenerator()
+    private var stops: [CGFloat] = []
+    private var zoom: CGFloat = 1
+    private var minimum: CGFloat = 1
+    private var maximum: CGFloat = 3
+    private var enabled = false
+    private var dragStart: CGFloat?
+    private var dragOrigin: CGPoint = .zero
+    private var heldDetent: CGFloat?
+    private var lastRequested: CGFloat?
+    var change: ((CGFloat) -> Void)?
 
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(detents, id: \.self) { stop in
-                let active = stop == activeStop
-                let text = label(active ? zoom : stop, precision: active ? 2 : 1)
-                Text(text)
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .foregroundStyle(active ? Color.black : paper)
-                    .background(active ? paper : Color.black.opacity(0.65), in: Capsule())
-                    .contentShape(Capsule())
-                    .gesture(zoomGesture(stop: stop, active: active))
-                    .accessibilityLabel("Zoom to \(label(stop))")
-                    .accessibilityValue(active ? label(zoom, precision: 2) : "")
-                    .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
-                    .accessibilityAction { if enabled { change(stop) } }
-                    .accessibilityAdjustableAction(adjustZoom)
-            }
-        }
-        .opacity(holding ? 0.01 : enabled ? 1 : 0.45)
-        .overlay(alignment: .bottom) {
-            if holding {
-                dial
-                    .frame(width: width, height: 128)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .onChange(of: holding) { _, held in
-            if !held { resetDrag() }
-        }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        stack.axis = .horizontal
+        stack.spacing = 8
+        stack.alignment = .center
+        addSubview(stack)
+        dial.isUserInteractionEnabled = false
+        dial.isHidden = true
+        addSubview(dial)
     }
 
-    private var dial: some View {
-        Canvas { context, size in
-            let center = CGPoint(x: size.width / 2, y: radius + 12)
-            let disk = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
-                                              width: radius * 2, height: radius * 2))
-            context.fill(disk, with: .color(.black.opacity(0.85)))
-            context.stroke(disk, with: .color(paper.opacity(0.22)), lineWidth: 1)
-            let tickStep = log(CGFloat(2)) / 8
-            let lower = Int(floor(log(minimum) / tickStep))
-            let upper = Int(ceil(log(maximum) / tickStep))
-            func angle(_ value: CGFloat) -> CGFloat { log(value / zoom) * radiansPerLogUnit }
-            func point(_ angle: CGFloat, _ distance: CGFloat) -> CGPoint {
-                CGPoint(x: center.x + sin(angle) * distance, y: center.y - cos(angle) * distance)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(zoom: CGFloat, minimum: CGFloat, maximum: CGFloat, stops: [CGFloat], enabled: Bool) {
+        self.zoom = zoom
+        self.minimum = minimum
+        self.maximum = maximum
+        self.enabled = enabled
+        if self.stops != stops {
+            finishDrag()
+            self.stops = stops
+            for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
+            for (index, stop) in stops.enumerated() {
+                let button = UIButton(type: .system)
+                button.tag = index
+                button.accessibilityIdentifier = "zoom-\(index)"
+                button.accessibilityLabel = "Zoom to \(label(stop))"
+                button.addTarget(self, action: #selector(tap(_:)), for: .touchUpInside)
+                let press = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
+                press.minimumPressDuration = 0.28
+                press.allowableMovement = 16
+                press.cancelsTouchesInView = true
+                button.addGestureRecognizer(press)
+                button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+                button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+                stack.addArrangedSubview(button)
             }
-            func tick(_ a: CGFloat, major: Bool) -> Path {
-                var path = Path()
-                path.move(to: point(a, radius - 6))
-                path.addLine(to: point(a, radius - (major ? 23 : 14)))
-                return path
-            }
-            for index in lower...upper {
-                let value = exp(CGFloat(index) * tickStep)
-                guard value >= minimum, value <= maximum,
-                      !detents.contains(where: { abs(log(value / $0)) < tickStep * 0.45 }) else { continue }
-                let a = angle(value)
-                guard abs(a) < .pi / 2 else { continue }
-                context.stroke(tick(a, major: false), with: .color(paper.opacity(0.45)), lineWidth: 1)
-            }
-            for stop in detents {
-                let a = angle(stop)
-                guard abs(a) < .pi / 2 else { continue }
-                context.stroke(tick(a, major: true), with: .color(paper), lineWidth: 1.5)
-                let position = point(a, radius - 39)
-                context.draw(Text(label(stop)).font(.caption2.monospacedDigit()).foregroundStyle(paper), at: position)
-            }
-            var marker = Path()
-            marker.move(to: CGPoint(x: center.x, y: 5))
-            marker.addLine(to: CGPoint(x: center.x, y: 38))
-            context.stroke(marker, with: .color(amber), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-            context.draw(Text(label(zoom, precision: 2)).font(.title3.monospacedDigit().weight(.semibold))
-                .foregroundStyle(amber), at: CGPoint(x: center.x, y: 84))
         }
+        let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
+        for (index, view) in stack.arrangedSubviews.enumerated() {
+            guard let button = view as? UIButton else { continue }
+            let selected = index == active
+            var config = UIButton.Configuration.plain()
+            config.title = label(selected ? zoom : stops[index], precision: selected ? 2 : 1)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 9, bottom: 0, trailing: 9)
+            config.baseForegroundColor = selected ? .black : .white
+            config.background.backgroundColor = selected ? .white : UIColor.black.withAlphaComponent(0.65)
+            config.cornerStyle = .capsule
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var result = attributes
+                result.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+                return result
+            }
+            button.configuration = config
+            button.isEnabled = enabled
+            button.accessibilityValue = selected ? label(zoom, precision: 2) : nil
+            button.isSelected = selected
+        }
+        dial.update(zoom: zoom, minimum: minimum, maximum: maximum, stops: stops)
+        setNeedsLayout()
     }
 
-    private func zoomGesture(stop: CGFloat, active: Bool) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.28, maximumDistance: 16)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .exclusively(before: TapGesture().map { _ in true })
-            .updating($holding) { value, state, _ in
-                if enabled, case .first(.second(true, _)) = value { state = true }
-            }
-            .onChanged { value in
-                guard enabled, case .first(.second(true, let drag)) = value else { return }
-                if dragStart == nil {
-                    let start = active ? zoom : stop
-                    dragStart = start
-                    heldDetent = nearestDetent(to: start, within: 0.012)
-                    change(start)
-                }
-                guard let drag, let start = dragStart else { return }
-                let proposed = clamped(start * exp(-drag.translation.width / (radius * radiansPerLogUnit)))
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        stack.frame = CGRect(x: (bounds.width - size.width) / 2, y: bounds.height - 44, width: size.width, height: 44)
+        dial.frame = bounds
+    }
+
+    // Only the button row intercepts touches; the rest remains the camera's viewfinder.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        enabled && stack.frame.contains(point)
+    }
+
+    @objc private func tap(_ sender: UIButton) {
+        guard enabled, dragStart == nil, stops.indices.contains(sender.tag) else { return }
+        change?(stops[sender.tag])
+    }
+
+    @objc private func hold(_ gesture: UILongPressGestureRecognizer) {
+        guard let button = gesture.view as? UIButton, stops.indices.contains(button.tag) else { return }
+        switch gesture.state {
+        case .began:
+            guard enabled else { return }
+            let active = stops.lastIndex(where: { $0 <= zoom + 0.001 }) ?? 0
+            let start = button.tag == active ? zoom : stops[button.tag]
+            dragStart = start
+            dragOrigin = gesture.location(in: self)
+            heldDetent = nearestDetent(to: start, within: 0.012)
+            dial.isHidden = false
+            stack.alpha = 0.05
+            feedback.prepare()
+            change?(start)
+        case .changed, .ended:
+            if let start = dragStart, enabled {
+                let translation = gesture.location(in: self).x - dragOrigin.x
+                let radius = max(108, bounds.width * 0.57)
+                let proposed = min(maximum, max(minimum, start * exp(-translation / (radius * ZoomDial.radiansPerLogUnit))))
                 let next = snapped(proposed)
-                if lastRequested != next {
-                    lastRequested = next
-                    change(next)
-                }
+                if lastRequested != next { lastRequested = next; change?(next) }
             }
-            .onEnded { value in
-                if enabled, case .second = value { change(stop) }
-                resetDrag()
-            }
+            if gesture.state == .ended { finishDrag() }
+        case .cancelled, .failed:
+            finishDrag()
+        default: break
+        }
     }
 
-    private func resetDrag() {
+    private func finishDrag() {
         dragStart = nil
         heldDetent = nil
         lastRequested = nil
-    }
-
-    private func adjustZoom(_ direction: AccessibilityAdjustmentDirection) {
-        guard enabled else { return }
-        let next: CGFloat
-        switch direction {
-        case .increment:
-            next = detents.first(where: { $0 > zoom * 1.01 }) ?? zoom * 1.15
-        case .decrement:
-            next = detents.last(where: { $0 < zoom / 1.01 }) ?? zoom / 1.15
-        @unknown default: return
-        }
-        change(clamped(next))
+        dial.isHidden = true
+        stack.alpha = 1
     }
 
     private func label(_ value: CGFloat, precision: Int = 1) -> String {
         Double(value).formatted(.number.precision(.fractionLength(0...precision))) + "×"
     }
 
-    private func clamped(_ value: CGFloat) -> CGFloat { min(maximum, max(minimum, value)) }
-
     private func nearestDetent(to value: CGFloat, within tolerance: CGFloat) -> CGFloat? {
-        let nearest = detents.min { abs(log(value / $0)) < abs(log(value / $1)) }
+        let nearest = stops.min { abs(log(value / $0)) < abs(log(value / $1)) }
         return nearest.flatMap { abs(log(value / $0)) <= tolerance ? $0 : nil }
     }
 
     private func snapped(_ value: CGFloat) -> CGFloat {
         if let heldDetent, abs(log(value / heldDetent)) < 0.075 { return heldDetent }
         let next = nearestDetent(to: value, within: 0.04)
-        if let next, next != heldDetent { UISelectionFeedbackGenerator().selectionChanged() }
+        if let next, next != heldDetent { feedback.selectionChanged(); feedback.prepare() }
         heldDetent = next
         return next ?? value
+    }
+}
+
+private final class ZoomDial: UIView {
+    static let radiansPerLogUnit: CGFloat = 0.84
+    private var zoom: CGFloat = 1
+    private var minimum: CGFloat = 1
+    private var maximum: CGFloat = 3
+    private var stops: [CGFloat] = []
+    private let markerColor = UIColor(red: 0.98, green: 0.72, blue: 0.35, alpha: 1)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+        accessibilityIdentifier = "zoom-dial"
+        isAccessibilityElement = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(zoom: CGFloat, minimum: CGFloat, maximum: CGFloat, stops: [CGFloat]) {
+        self.zoom = zoom; self.minimum = minimum; self.maximum = maximum; self.stops = stops
+        accessibilityLabel = "Zoom wheel"
+        accessibilityValue = label(zoom, precision: 2)
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        let radius = max(108, bounds.width * 0.57)
+        let center = CGPoint(x: bounds.midX, y: radius + 12)
+        let disk = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        context.setFillColor(UIColor.black.withAlphaComponent(0.85).cgColor)
+        context.fillEllipse(in: disk)
+        context.setStrokeColor(UIColor.white.withAlphaComponent(0.22).cgColor)
+        context.strokeEllipse(in: disk)
+        let tickStep = log(CGFloat(2)) / 8
+        let lower = Int(floor(log(minimum) / tickStep))
+        let upper = Int(ceil(log(maximum) / tickStep))
+        func angle(_ value: CGFloat) -> CGFloat { log(value / zoom) * Self.radiansPerLogUnit }
+        func point(_ angle: CGFloat, _ distance: CGFloat) -> CGPoint {
+            CGPoint(x: center.x + sin(angle) * distance, y: center.y - cos(angle) * distance)
+        }
+        func tick(_ a: CGFloat, major: Bool) {
+            context.setStrokeColor(UIColor.white.withAlphaComponent(major ? 1 : 0.45).cgColor)
+            context.setLineWidth(major ? 1.5 : 1)
+            context.move(to: point(a, radius - 6))
+            context.addLine(to: point(a, radius - (major ? 23 : 14)))
+            context.strokePath()
+        }
+        for index in lower...upper {
+            let value = exp(CGFloat(index) * tickStep)
+            guard value >= minimum, value <= maximum,
+                  !stops.contains(where: { abs(log(value / $0)) < tickStep * 0.45 }) else { continue }
+            let a = angle(value)
+            if abs(a) < .pi / 2 { tick(a, major: false) }
+        }
+        for stop in stops {
+            let a = angle(stop)
+            guard abs(a) < .pi / 2 else { continue }
+            tick(a, major: true)
+            draw(label(stop), at: point(a, radius - 39), size: 11, color: .white)
+        }
+        context.setStrokeColor(markerColor.cgColor)
+        context.setLineWidth(2.5)
+        context.setLineCap(.round)
+        context.move(to: CGPoint(x: center.x, y: 5))
+        context.addLine(to: CGPoint(x: center.x, y: 38))
+        context.strokePath()
+        draw(label(zoom, precision: 2), at: CGPoint(x: center.x, y: 84), size: 20, color: markerColor)
+    }
+
+    private func label(_ value: CGFloat, precision: Int = 1) -> String {
+        Double(value).formatted(.number.precision(.fractionLength(0...precision))) + "×"
+    }
+
+    private func draw(_ text: String, at point: CGPoint, size: CGFloat, color: UIColor) {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold), .foregroundColor: color
+        ]
+        let textSize = (text as NSString).size(withAttributes: attributes)
+        (text as NSString).draw(at: CGPoint(x: point.x - textSize.width / 2, y: point.y - textSize.height / 2), withAttributes: attributes)
     }
 }
 
@@ -777,6 +843,9 @@ private struct Finder: UIViewRepresentable {
     let captureEnabled: Bool
     let zoom: CGFloat
     let cropFactor: CGFloat
+    let zoomMinimum, zoomMaximum: CGFloat
+    let zoomDetents: [CGFloat]
+    let zoomEnabled: Bool
     let changeZoom: (CGFloat) -> Void
     let shutter: () -> Void
     let meter: (CGPoint) -> Void
@@ -794,9 +863,14 @@ private struct Finder: UIViewRepresentable {
         surface.layer.addSublayer(surface.preview)
         surface.preview.session = hardware.session
         surface.preview.videoGravity = .resizeAspectFill
-        surface.addGestureRecognizer(UITapGestureRecognizer(target: surface, action: #selector(Surface.tap(_:))))
-        surface.addGestureRecognizer(UIPinchGestureRecognizer(target: surface, action: #selector(Surface.pinch(_:))))
-        surface.addGestureRecognizer(UILongPressGestureRecognizer(target: surface, action: #selector(Surface.lock(_:))))
+        let gestures = [UITapGestureRecognizer(target: surface, action: #selector(Surface.tap(_:))),
+                        UIPinchGestureRecognizer(target: surface, action: #selector(Surface.pinch(_:))),
+                        UILongPressGestureRecognizer(target: surface, action: #selector(Surface.lock(_:)))] as [UIGestureRecognizer]
+        for gesture in gestures {
+            gesture.delegate = surface
+            surface.addGestureRecognizer(gesture)
+        }
+        surface.addSubview(surface.zoomControls)
         return surface
     }
 
@@ -805,6 +879,9 @@ private struct Finder: UIViewRepresentable {
         uiView.changeZoom = changeZoom
         uiView.zoom = zoom
         uiView.cropFactor = cropFactor
+        uiView.zoomControls.change = changeZoom
+        uiView.zoomControls.update(zoom: zoom, minimum: zoomMinimum, maximum: zoomMaximum,
+                                   stops: zoomDetents, enabled: zoomEnabled)
         uiView.meter = meter
         uiView.lockExposure = lockExposure
         uiView.captureEvent.isEnabled = captureEnabled
@@ -812,8 +889,14 @@ private struct Finder: UIViewRepresentable {
         uiView.setNeedsLayout()
     }
 
-    final class Surface: UIView {
+    final class Surface: UIView, UIGestureRecognizerDelegate {
         let preview = AVCaptureVideoPreviewLayer()
+        fileprivate let zoomControls = ZoomOverlay()
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let view = touch.view else { return true }
+            return view !== zoomControls && !view.isDescendant(of: zoomControls)
+        }
         var changeZoom: ((CGFloat) -> Void)?
         var zoom: CGFloat = 1
         var cropFactor: CGFloat = 1
@@ -857,6 +940,7 @@ private struct Finder: UIViewRepresentable {
             let height = bounds.height * cropFactor
             preview.frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
                                    width: width, height: height)
+            zoomControls.frame = CGRect(x: 0, y: bounds.height - 138, width: bounds.width, height: 128)
             CATransaction.commit()
             applyPreviewRotation()
         }
