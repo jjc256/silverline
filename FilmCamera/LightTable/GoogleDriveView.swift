@@ -236,20 +236,38 @@ struct GoogleDriveView: View {
         Task {
             defer { end() }
             var committed = 0, unchanged = 0, filesUploaded = 0, bytes: Int64 = 0
+            var failures: [String] = [], messages: [String] = []
             do {
                 guard var snapshot = try await service.library(create: true) else { throw FilmError.message("Could not create Silverline's backup folder.") }
                 for (index, frame) in frames.enumerated() {
                     if stop { break }
                     operation = "Backing up frame \(index + 1) of \(frames.count)…"
-                    let prepared = try await Task.detached(priority: .userInitiated) { try FrameBackup.prepare(frame: frame, library: directory) }.value
-                    let result = try await service.backup(prepared, in: snapshot)
-                    snapshot = result.library
-                    cloud = snapshot
-                    if result.skipped { unchanged += 1 } else { committed += 1 }
-                    filesUploaded += result.filesUploaded; bytes += result.bytesUploaded
+                    do {
+                        let prepared = try await Task.detached(priority: .userInitiated) { try FrameBackup.prepare(frame: frame, library: directory) }.value
+                        let result = try await service.backup(prepared, in: snapshot)
+                        snapshot = result.library
+                        cloud = snapshot
+                        if result.skipped { unchanged += 1 } else { committed += 1 }
+                        filesUploaded += result.filesUploaded; bytes += result.bytesUploaded
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Skip this frame and keep going; files it already uploaded are reused on retry.
+                        let name = frame.date.formatted(date: .abbreviated, time: .shortened)
+                        failures.append("\(name): \(error.localizedDescription)")
+                        messages.append(error.localizedDescription)
+                        // An expired sign-in fails every later frame the same way.
+                        if messages.count >= 3, Set(messages.suffix(3)).count == 1 {
+                            failures.append("Stopped after repeated identical errors.")
+                            break
+                        }
+                    }
                 }
                 let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                status = "\(committed) new versions, \(unchanged) unchanged. \(filesUploaded) files uploaded (\(size)).\(stop ? " Stopped." : " Verified on Google Drive.")"
+                var summary = "\(committed) new versions, \(unchanged) unchanged. \(filesUploaded) files uploaded (\(size))."
+                if failures.isEmpty { summary += stop ? " Stopped." : " Verified on Google Drive." }
+                else { summary += "\(stop ? " Stopped." : "") \(failures.count) failed. Back up again to retry them:\n" + failures.joined(separator: "\n") }
+                status = summary
             } catch { status = "\(committed) versions committed. \(error.localizedDescription)" }
         }
     }
