@@ -130,9 +130,37 @@ struct Settings: Codable, Sendable {
     var scanContrast: Float?
     var rawColor: Float?
     var noiseReductionStrength: Float?
+    /// -1 fades the print's black to a dark gray, +1 clips the deepest shadows to black.
+    var blackPoint: Float?
     var scanSize: ScanSize?
     var stabilizeVideo: Bool?
     var videoStabilizationEnabled: Bool { stabilizeVideo ?? true }
+
+    /// Signed linear print level for `blackPoint`: negative lifts black to this
+    /// level, positive maps this level to black. Full travel is 15% in sRGB.
+    var blackLevel: Float {
+        let amount = min(1, max(-1, blackPoint ?? 0))
+        let encoded = 0.15 * abs(amount)
+        let linear = encoded <= 0.04045 ? encoded / 12.92 : pow((encoded + 0.055) / 1.055, 2.4)
+        return amount < 0 ? -linear : linear
+    }
+
+    /// Push/pull only scaled the light reaching the film, the same as exposure,
+    /// and time, temperature and agitation set a single development rate. The
+    /// editor shows exposure and time, so fold older recipes into those two.
+    var editable: Settings {
+        var settings = self
+        if push != 0 {
+            settings.brightnessEV = min(2, max(-2, (brightnessEV ?? 0) + push))
+            settings.push = 0
+        }
+        if temperature != 38 || agitation != 1 {
+            settings.time = min(2, max(0.5, time * exp((temperature - 38) * 0.085) * pow(agitation, 0.3)))
+            settings.temperature = 38
+            settings.agitation = 1
+        }
+        return settings
+    }
     var rawNoiseReduction: RAWNoiseReduction {
         RAWNoiseReduction(strength: noiseReductionStrength ?? RAWNoiseReduction.automatic)
     }

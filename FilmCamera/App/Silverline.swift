@@ -1552,7 +1552,7 @@ private struct FrameView: View {
                 }
                 .padding(18)
                 .onAppear {
-                    settings = frame.settings
+                    settings = frame.settings.editable
                     stockID = frame.stock.id
                 }
             }
@@ -1823,22 +1823,26 @@ private struct FrameView: View {
     private func controls(_ frame: Frame) -> some View {
         let neutral = (stocks.first(where: { $0.id == stockID }) ?? frame.stock).isNeutral
         return VStack(alignment: .leading, spacing: 10) {
-            DisclosureGroup("Scan adjustments") {
+            DisclosureGroup("Adjustments") {
+                Toggle("Auto exposure", isOn: Binding(
+                    get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
+                setting("Exposure", value: Binding(get: { settings.brightnessEV ?? 0 },
+                        set: { settings.brightnessEV = $0 }), range: -2...2, stride: 0.25, unit: "EV")
+                setting("Contrast", value: Binding(get: { settings.scanContrast ?? 0 },
+                        set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
+                setting("Black point", value: Binding(get: { settings.blackPoint ?? 0 },
+                        set: { settings.blackPoint = $0 }), range: -1...1, stride: 0.05, unit: "")
+                Text("Left fades blacks, right deepens them.")
+                    .font(.caption2).foregroundStyle(.secondary)
                 if frame.input != .heic && frame.input != .chart {
-                    setting("RAW color", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
+                    setting("Saturation", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
                             set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
                 }
                 if [.bayer, .proRAW, .imported, .hdr, .multiple, .video].contains(frame.input) {
                     noiseReductionControl
                 }
-                Toggle("Balance indoor exposure", isOn: Binding(
-                    get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
-                setting("Brightness", value: Binding(get: { settings.brightnessEV ?? 0 },
-                        set: { settings.brightnessEV = $0 }), range: -2...2, stride: 0.25, unit: "EV")
-                setting("Contrast", value: Binding(get: { settings.scanContrast ?? 0 },
-                        set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
             }
-            DisclosureGroup("Development settings") {
+            DisclosureGroup("Development") {
                 if !neutral {
                     Picker("Quality", selection: $settings.quality) {
                         ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
@@ -1851,10 +1855,7 @@ private struct FrameView: View {
                     }
                 }
                 if !neutral {
-                    setting("Push / pull", value: $settings.push, range: -2...2, stride: 0.25, unit: "stops")
-                    setting("Time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
-                    setting("Temperature", value: $settings.temperature, range: 30...45, stride: 1, unit: "°C")
-                    setting("Agitation", value: $settings.agitation, range: 0.5...2, stride: 0.1, unit: "×")
+                    setting("Development time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
                     Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
                 }
             }

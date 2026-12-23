@@ -199,6 +199,18 @@ actor Developer {
         if let contrast = settings.scanContrast, contrast != 0 {
             image = image.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1 + contrast])
         }
+        let black = CGFloat(settings.blackLevel)
+        if black != 0 {
+            // Same linear levels as the film print: lift black, or map the level to black.
+            let gain = black > 0 ? 1 / (1 - black) : 1 + black
+            let bias = black > 0 ? -black / (1 - black) : -black
+            image = image.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: gain, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: gain, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: gain, w: 0),
+                "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 0)
+            ])
+        }
         await progress(.init(stage: "Rendering neutral scan", tiles: 0, total: 1, tileHeight: 0,
                              elapsed: Date().timeIntervalSince(start)))
         context.render(image, toBitmap: scan.contents(), rowBytes: width * 4, bounds: scene.extent,
@@ -362,7 +374,8 @@ actor Developer {
                            stock.cloudRadiusMicrons * Float(max(width, height)) / 36_000],
                 printLevels: [rendering.printLevels[0], rendering.printLevels[1],
                               rendering.printLevels[2], rendering.printLevels[3]],
-                printBalance: vector(rendering.printBalance),
+                printBalance: SIMD4(rendering.printBalance[0], rendering.printBalance[1],
+                                    rendering.printBalance[2], settings.blackLevel),
                 scanAdjustment: [balance + (settings.brightnessEV ?? 0), settings.scanContrast ?? 0,
                                  spectrum.dyeDensityPower, rendering.smoothPrintCurve == true ? 1 : 0],
                 colorRed: SIMD4(correction.columns.0.x, correction.columns.0.y, correction.columns.0.z,

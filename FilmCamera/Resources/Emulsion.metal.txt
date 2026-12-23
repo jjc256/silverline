@@ -20,7 +20,7 @@ struct Film {
     float4 scanWhite;
     float4 emulsion; // cloud overlap, dye crossover, log crystal-area spread, radius in pixels
     float4 printLevels; // shadow, lower mid, middle, highlight
-    float4 printBalance;
+    float4 printBalance; // near-white print color, signed linear black level
     float4 scanAdjustment; // brightness in EV, contrast, dye density exponent, smooth print
     float4 colorRed, colorGreen, colorBlue, scanChroma;
     float4 printSlope0, printSlope1, printSlope2, printSlope3, printSlope4, printSlope5;
@@ -282,6 +282,10 @@ kernel void fixAndScan(device const half4* dye [[buffer(0)]], device uchar4* neg
         float gamut = min(1.0f, (1 - gray) / max(peak - gray, 0.00001f));
         scan = clamp(gray + gamut * (balanced - gray), 0.0f, 1.0f);
     }
+    // Black point: a negative level lifts black, a positive level maps to black.
+    float black = f.printBalance.w;
+    if (black > 0) scan = max(0.0f, (scan - black) / (1 - black));
+    else if (black < 0) scan = -black + (1 + black) * scan;
     float3 encoded = select(scan * 12.92f, 1.055f * pow(scan, float3(1.0f / 2.4f)) - 0.055f, scan > 0.0031308f);
     float3 negEncoded = select(transmitted * 12.92f, 1.055f * pow(transmitted, float3(1.0f / 2.4f)) - 0.055f, transmitted > 0.0031308f);
     positive[pixel] = uchar4(uchar3(round(encoded * 255)), 255);
