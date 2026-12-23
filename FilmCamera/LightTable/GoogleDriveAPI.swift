@@ -410,6 +410,24 @@ actor DriveFrameBackup {
         return frame
     }
 
+    /// Keeps only each frame's newest complete version. Files the deleted versions used
+    /// alone are removed by `collectGarbage`. Versions are only superseded by a complete,
+    /// checksum-verified newer one, so a frame never loses its last good backup.
+    func prune(_ current: DriveLibrary) async throws -> (DriveLibrary, Int) {
+        var library = current
+        let latest = library.latest
+        let stale = library.versions.filter { version in
+            guard let newest = latest[version.header.frameID], newest.id != version.id else { return false }
+            return version.manifest.backedUpAt <= newest.manifest.backedUpAt
+        }
+        for version in stale {
+            try await store.delete(id: version.id)
+            remove(version.id)
+            library.versions.removeAll { $0.id == version.id }
+        }
+        return (library, stale.count)
+    }
+
     /// Deletes every version of a frame and the stored files no other version uses.
     func deleteFrame(_ id: UUID, in current: DriveLibrary) async throws -> DriveLibrary {
         var library = current

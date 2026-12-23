@@ -279,7 +279,9 @@ enum FrameSync: Equatable, Sendable {
             for id in states.keys where !library.frames.contains(where: { $0.id == id }) { states[id] = nil }
             FrameBackup.digests.save()
             await optimizeStorage(snapshot)
-            if messages.isEmpty, uploadsAllowed, remaining == 0 { snapshot = await cleanUp(snapshot, backup: backup) }
+            var pruned = 0
+            if online, let (kept, count) = try? await backup.prune(snapshot) { snapshot = kept; pruned = count }
+            if messages.isEmpty, uploadsAllowed, remaining == 0 { snapshot = await cleanUp(snapshot, backup: backup, now: pruned > 0) }
             cloud = snapshot
             lastSynced = Date()
             message = messages.last.map { "\(failures) frames could not be backed up and will retry. \($0)" }
@@ -304,10 +306,11 @@ enum FrameSync: Equatable, Sendable {
         }
     }
 
-    /// At most daily, delete stored files no backup refers to any more.
-    private func cleanUp(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async -> DriveLibrary {
+    /// Daily, and right after older versions are replaced, delete stored files no backup
+    /// refers to any more and that were uploaded more than a day ago.
+    private func cleanUp(_ snapshot: DriveLibrary, backup: DriveFrameBackup, now: Bool) async -> DriveLibrary {
         let defaults = UserDefaults.standard
-        if let last = defaults.object(forKey: Keys.collected) as? Date, Date().timeIntervalSince(last) < 86_400 { return snapshot }
+        if !now, let last = defaults.object(forKey: Keys.collected) as? Date, Date().timeIntervalSince(last) < 86_400 { return snapshot }
         guard let (cleaned, _) = try? await backup.collectGarbage(in: snapshot, before: Date().addingTimeInterval(-86_400)) else { return snapshot }
         defaults.set(Date(), forKey: Keys.collected)
         return cleaned

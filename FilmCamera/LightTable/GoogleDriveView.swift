@@ -37,7 +37,7 @@ struct GoogleDriveView: View {
                         }
                         .disabled(sync.current != nil || !sync.online)
                     } header: { Text("Backup") } footer: {
-                        Text("With automatic backup on, new and changed frames upload on their own, while Silverline is open and overnight while charging on Wi-Fi. Each frame is recorded only after Drive confirms every file's checksum. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
+                        Text("With automatic backup on, new and changed frames upload on their own, while Silverline is open and overnight while charging on Wi-Fi. Each frame is recorded only after Drive confirms every file's checksum, and only its current version is kept. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
                     }
                     Section {
                         Toggle("Optimize iPhone Storage", isOn: $sync.optimize)
@@ -49,7 +49,7 @@ struct GoogleDriveView: View {
                         Text("When free space drops below \(sync.reserveText), Silverline removes downloads of the backed-up frames you have not opened for the longest, until there is room again. Nothing is deleted from Google Drive. Frames opened in the last \(DriveSync.recentDays) days and frames marked Keep on iPhone keep their downloads.")
                     }
                     Section("Restore") {
-                        NavigationLink("Browse backups and older versions") { DriveBackupBrowser(library: library) }
+                        NavigationLink("Browse backups") { DriveBackupBrowser(library: library) }
                     }
                 }
                 Section {
@@ -107,24 +107,19 @@ struct DriveSyncSummary: View {
 struct DriveBackupBrowser: View {
     let library: Library
     @Environment(DriveSync.self) private var sync
-    @State private var previousVersions = false
     @State private var selected: Set<String> = []
     @State private var restoring: (done: Int, total: Int)?
     @State private var status: String?
 
     private var versions: [DriveFrameVersion] {
         let sorted = (sync.cloud?.versions ?? []).sorted { $0.header.date == $1.header.date ? $0.manifest.backedUpAt > $1.manifest.backedUpAt : $0.header.date > $1.header.date }
-        if previousVersions { return sorted }
         var seen = Set<UUID>()
         return sorted.filter { seen.insert($0.header.frameID).inserted }
     }
 
     var body: some View {
         List {
-            Section {
-                Toggle("Show older versions", isOn: $previousVersions)
-                    .onChange(of: previousVersions) { _, _ in selected.formIntersection(Set(versions.map(\.id))) }
-            } footer: { Text("Restoring makes a separate copy in the Light Table. To bring back a frame whose download you removed, open it in the Light Table instead.") }
+            Section {} footer: { Text("Google Drive keeps the current version of each frame. Restoring makes a separate copy in the Light Table. To bring back a frame whose download you removed, open it in the Light Table instead.") }
             if versions.isEmpty { Text(sync.reading != nil ? "Reading backups…" : "No backups found.").foregroundStyle(.secondary) }
             ForEach(versions) { version in
                 Button {

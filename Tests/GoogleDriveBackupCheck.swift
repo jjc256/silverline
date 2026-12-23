@@ -230,10 +230,44 @@ actor FakeDrive: DriveStore {
         let (cleaned, freed) = try await service.collectGarbage(in: aged, before: Date().addingTimeInterval(-86_400))
         precondition(freed == 6 && cleaned.blobs[orphanSHA] == nil && cleaned.versions.allSatisfy(\.complete), "Cleanup removed the wrong files.")
 
+        // A redeveloped frame keeps only its current version; the old version's own files
+        // are collected once old enough, and other frames are untouched.
+        let redeveloped = root.appending(path: "redeveloped")
+        try manager.copyItem(at: source, to: redeveloped)
+        let changedFrame = prepared[0].header.frameID
+        let changedFolder = redeveloped.appending(path: changedFrame.uuidString)
+        guard let changedRecord = frames.first(where: { $0.id == changedFrame }), let run = changedRecord.finishedID else {
+            throw FilmError.message("The fixture frame has no development.")
+        }
+        let newScan = changedFolder.appending(path: run.uuidString).appending(path: "scan.heic")
+        var scanBytes = try Data(contentsOf: newScan)
+        scanBytes.append(contentsOf: [1, 2, 3])
+        try scanBytes.write(to: newScan)
+        let oldScanSHA = prepared[0].header.entries.first { $0.path.hasSuffix("scan.heic") }!.sha256
+        let newer = try FrameBackup.prepare(frame: changedRecord, library: redeveloped)
+        try await Task.sleep(for: .milliseconds(20))
+        let redevelop = try await service.backup(newer, in: cleaned)
+        precondition(redevelop.filesUploaded == 1, "Redevelop uploaded \(redevelop.filesUploaded) files instead of only the new scan.")
+        let both: [DriveFrameVersion] = redevelop.library.versions.filter { $0.header.frameID == changedFrame }
+        precondition(both.count == 2)
+        let (pruned, prunedCount) = try await service.prune(redevelop.library)
+        let survivors: [String] = pruned.versions.filter { $0.header.frameID == changedFrame }.map { $0.header.fingerprint }
+        precondition(prunedCount == 1 && survivors == [newer.header.fingerprint], "Pruning kept the wrong version.")
+        precondition(pruned.versions.count == frames.count && pruned.versions.allSatisfy(\.complete), "Pruning touched another frame.")
+        let (_, alreadyPruned) = try await service.prune(pruned)
+        precondition(alreadyPruned == 0)
+        await drive.age()
+        guard let afterPrune = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+        precondition(afterPrune.versions.count == frames.count)
+        let (collected, _) = try await service.collectGarbage(in: afterPrune, before: Date().addingTimeInterval(-86_400))
+        let stillUsed = collected.versions.contains { $0.header.entries.contains { $0.sha256 == oldScanSHA } }
+        precondition((collected.blobs[oldScanSHA] == nil) == !stillUsed && collected.versions.allSatisfy(\.complete),
+                     "The old scan was collected wrongly (still used by another frame: \(stillUsed)).")
+
         // Deleting a frame everywhere removes its versions and files no other frame uses.
         if frames.count > 1 {
             let doomed = prepared[1].header.frameID
-            _ = try await service.deleteFrame(doomed, in: cleaned)
+            _ = try await service.deleteFrame(doomed, in: collected)
             guard let remaining = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
             precondition(!remaining.versions.contains { $0.header.frameID == doomed } && remaining.versions.allSatisfy(\.complete),
                          "Deleting one frame damaged another.")
