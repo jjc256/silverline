@@ -19,10 +19,24 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            if CommandLine.arguments.contains("--benchmark-video"),
+               ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil {
+                ProgressView("Benchmarking video development")
+                    .preferredColorScheme(.dark)
+                    .task { await runFixture() }
+            } else {
+                Workbench(library: library, camera: camera, stocks: stocks)
+                    .preferredColorScheme(.dark)
+                    .tint(amber)
+                    .task { await runFixture() }
+            }
+            #else
             Workbench(library: library, camera: camera, stocks: stocks)
                 .preferredColorScheme(.dark)
                 .tint(amber)
                 .task { await runFixture() }
+            #endif
 
         }
     }
@@ -35,6 +49,64 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
         #endif
         return Library.defaultDirectory()
     }
+
+    #if DEBUG
+    private func benchmarkVideo() async {
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        let output = library.directory.appending(path: "benchmark.json")
+        var rows: [[String: Any]] = []
+        func record(_ status: String) {
+            let result: [String: Any] = ["status": status, "runs": rows]
+            if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: output, options: .atomic)
+            }
+        }
+        do {
+            let source = library.directory.appending(path: "benchmark-input/Original.mov")
+            let recipe = try VideoRecipe.load(beside: source)
+            guard let stock = stocks.first(where: { $0.id == "daybreak" }) else { throw FilmError.message("No stock.") }
+            var info = CaptureInfo(lens: "Benchmark Bayer video")
+            info.duration = recipe.duration
+            let frame = Frame(id: UUID(), date: Date(), stock: stock, seed: 0x5eed, input: .video, capture: info)
+            var settings = Settings()
+            settings.quality = .equivalent
+            let developer = Developer()
+            let environment = ProcessInfo.processInfo.environment
+            let count = min(recipe.frames, max(1, environment["SILVERLINE_BENCHMARK_FRAMES"].flatMap(Int.init) ?? 24))
+            let modes = environment["SILVERLINE_BENCHMARK_MODES"]?.split(separator: ",").compactMap { Int($0) }
+                ?? [1, 0, 1, 2, 3, 3, 2, 1, 0]
+            var reference: [String]?
+            for (index, mode) in modes.enumerated() {
+                let run = library.directory.appending(path: "benchmark-\(index)")
+                if FileManager.default.fileExists(atPath: run.path) { try FileManager.default.removeItem(at: run) }
+                try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+                let report = Report(id: UUID(), frame: frame.id, stock: stock, seed: frame.seed, input: .video,
+                    capture: info, settings: settings, engine: Developer.revision, appVersion: "benchmark", os: UIDevice.current.systemVersion)
+                let thermalBefore = Thermal.label
+                record("running mode \(mode) pass \(index), thermal \(thermalBefore)")
+                let start = Date()
+                let result = try await developer.renderVideo(frame: frame, directory: library.directory, run: run,
+                    settings: settings, report: report, sourceOverride: source, maxFrames: index == 0 ? 4 : count,
+                    concurrency: mode, verifyPixels: index != 0) { _ in }
+                if index != 0 {
+                    let digests = try JSONDecoder().decode([String].self, from: Data(contentsOf: run.appending(path: "video-pixel-digests.json")))
+                    if reference == nil { reference = digests }
+                    rows.append(["mode": mode, "seconds": Date().timeIntervalSince(start),
+                        "processingSeconds": result.stages["Video frame processing seconds"] ?? 0,
+                        "frames": digests.count, "pixelIdentical": digests == reference,
+                        "width": result.width, "height": result.height, "thermalBefore": thermalBefore,
+                        "thermalAfter": Thermal.label, "thermals": result.thermals])
+                    record("completed pass \(index)")
+                }
+                try FileManager.default.removeItem(at: run)
+            }
+            record("finished")
+        } catch {
+            record("failed: \(error.localizedDescription)")
+        }
+    }
+    #endif
 
     private func runFixture() async {
         #if DEBUG
@@ -51,6 +123,12 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
            let frame = library.frames.first(where: { $0.id == id && $0.input == .video }),
            frame.state == .paused || frame.state == .attention {
             library.enqueue([id])
+            return
+        }
+        if CommandLine.arguments.contains("--benchmark-video"),
+           ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil {
+            camera.hardware.stop()
+            await benchmarkVideo()
             return
         }
         if CommandLine.arguments.contains("--video-selftest"),

@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreImage
+import CryptoKit
 import Foundation
 import ImageIO
 import Metal
@@ -154,7 +155,9 @@ actor Developer {
         }
     }
 
-    struct Developed {
+    // The GPU has completed its last command before these buffers are returned.
+    // Consumers only read them, including the ordered movie writer.
+    struct Developed: @unchecked Sendable {
         let scan: any MTLBuffer
         let negative: (any MTLBuffer)?
         let width, height: Int
@@ -630,11 +633,30 @@ enum DevelopmentPause: LocalizedError {
 // MARK: - Video
 
 extension Developer {
-    /// Develops each frame of a binned Bayer log clip through the emulsion model and
-    /// writes an HEVC film with the original audio. Grain is reseeded per frame;
-    /// the automatic balance is measured once so exposure does not flicker.
+    private struct VideoInput: Sendable {
+        let index: Int
+        let time, duration: CMTime
+        let scene: CIImage
+    }
+
+    private struct VideoOutput: Sendable {
+        let input: VideoInput
+        let developed: Developed
+        let report: Report
+    }
+
+    static var defaultVideoConcurrency: Int {
+        let memory = ProcessInfo.processInfo.physicalMemory
+        if memory >= 10_000_000_000 { return 3 }
+        if memory >= 6_000_000_000 { return 2 }
+        return 1
+    }
+
+    /// Develops Bayer log frames through the emulsion model and writes ordered HEVC
+    /// with original audio. Exposure balance is fixed by the first frame.
     func renderVideo(frame: Frame, directory: URL, run: URL, settings: Settings, report: Report,
                      sourceOverride: URL? = nil, maxFrames: Int? = nil,
+                     concurrency: Int = Developer.defaultVideoConcurrency, verifyPixels: Bool = false,
                      progress: @Sendable (DevelopmentProgress) async -> Void) async throws -> Report {
         var report = report
         let start = Date()
@@ -643,6 +665,9 @@ extension Developer {
         let pictureURL = run.appending(path: "film-picture.mov")
         let context = CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false])
         var film: FilmMovieWriter?
+        var decoding: Task<VideoInput, Error>?
+        var developing: [Task<VideoOutput, Error>] = []
+        var writing: Task<Void, Error>?
         do {
             if !frame.stock.isNeutral { _ = try initialize() }
             let original = sourceOverride ?? frame.original(in: directory)
@@ -686,26 +711,79 @@ extension Developer {
             try? FileManager.default.removeItem(at: movieURL)
             try? FileManager.default.removeItem(at: pictureURL)
 
-            var index = 0
-            while index < total, let sample = videoOutput.copyNextSampleBuffer() {
+            // Bound in-flight work: a decoded lookahead frame, at most `depth` emulsion
+            // renders, and one ordered encoder append. The first frame establishes balance.
+            let depth = max(1, min(3, concurrency))
+            let pipelined = concurrency > 0
+            var index = 0, readIndex = 0
+            var pixelDigests: [String] = []
+            var template = report
+            template.stages = [:]
+            template.thermals = []
+            let frameTemplate = template
+            let zoom = frame.capture.digitalZoomFactor ?? 1
+            let stabilizationPlan = stabilization
+            func readNext() -> Task<VideoInput, Error>? {
+                guard readIndex < total else { return nil }
+                while let sample = videoOutput.copyNextSampleBuffer() {
+                    guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+                    let position = readIndex
+                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                    let duration = CMSampleBufferGetDuration(sample)
+                    readIndex += 1
+                    // The decoder owns a retained pixel buffer until it has copied the
+                    // scene into independent linear storage. It never writes the buffer.
+                    nonisolated(unsafe) let retained = pixels
+                    return Task.detached {
+                        try Task.checkCancellation()
+                        var scene = try LogVideoDecoder.scene(retained, recipe: recipe, zoom: zoom, maxLongSide: 1920)
+                        scene = SceneDecoder.denoiseVideo(scene, noiseReduction: settings.rawNoiseReduction)
+                        if let stabilizationPlan { scene = stabilizationPlan.apply(scene, at: position) }
+                        scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
+                        return VideoInput(index: position, time: time, duration: duration, scene: scene)
+                    }
+                }
+                return nil
+            }
+
+            func waitForWriter(_ pending: Task<Void, Error>?) async throws {
+                guard let pending else { return }
+                try await withTaskCancellationHandler { try await pending.value } onCancel: { pending.cancel() }
+            }
+
+            let processingStart = Date()
+            decoding = readNext()
+            while decoding != nil || !developing.isEmpty {
                 try Task.checkCancellation()
-                guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
-                let time = CMSampleBufferGetPresentationTimeStamp(sample)
-                let duration = CMSampleBufferGetDuration(sample)
-                if duration.isNumeric, duration.seconds > 0 { frameDuration = duration }
-                lastTime = time
+                while developing.count < depth, let next = decoding {
+                    let input = try await withTaskCancellationHandler { try await next.value } onCancel: { next.cancel() }
+                    decoding = pipelined ? readNext() : nil
+                    let fixedBalance = balance
+                    let seed = input.index == 0 ? frame.seed : CrystalGrid.hash(frame.seed ^ (UInt32(truncatingIfNeeded: input.index) &* 0x9e37_79b9))
+                    developing.append(Task {
+                        var frameReport = frameTemplate
+                        let developed = try await develop(scene: input.scene, frame: frame, seed: seed, settings: settings,
+                            tables: tables, balanceOverride: fixedBalance, run: run, report: &frameReport, checkpoints: false,
+                            context: context, start: Date(), progress: { _ in })
+                        return VideoOutput(input: input, developed: developed, report: frameReport)
+                    })
+                    if index == 0 || !pipelined { break }
+                }
+                guard let next = developing.first else { break }
                 await progress(.init(stage: "Developing frame \(index + 1) of \(total)", tiles: index, total: total,
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
-                var scene = try LogVideoDecoder.scene(pixels, recipe: recipe, zoom: frame.capture.digitalZoomFactor ?? 1,
-                                                      maxLongSide: 1920)
-                scene = SceneDecoder.denoiseVideo(scene, noiseReduction: settings.rawNoiseReduction)
-                if let stabilization { scene = stabilization.apply(scene, at: index) }
-                scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
-                let seed = index == 0 ? frame.seed : CrystalGrid.hash(frame.seed ^ (UInt32(truncatingIfNeeded: index) &* 0x9e37_79b9))
-                let developed = try await develop(scene: scene, frame: frame, seed: seed, settings: settings, tables: tables,
-                                                  balanceOverride: balance, run: run, report: &report, checkpoints: false,
-                                                  context: context, start: start, progress: { _ in })
-                if balance == nil { balance = report.automaticBalanceEV ?? 0 }
+                let item = try await withTaskCancellationHandler { try await next.value } onCancel: { next.cancel() }
+                developing.removeFirst()
+                let input = item.input, developed = item.developed
+                if balance == nil { balance = item.report.automaticBalanceEV ?? 0 }
+                let accumulated = report.stages.merging(item.report.stages, uniquingKeysWith: +)
+                let thermals = report.thermals + item.report.thermals.filter { !report.thermals.contains($0) }
+                report = item.report
+                report.stages = accumulated
+                report.thermals = thermals
+                let time = input.time
+                if input.duration.isNumeric, input.duration.seconds > 0 { frameDuration = input.duration }
+                lastTime = time
                 if index == 0 {
                     firstTime = time
                     let metadata = Self.exportMetadata(for: frame, source: original)
@@ -717,19 +795,36 @@ extension Developer {
                         try Self.encode(negative, width: developed.width, height: developed.height, type: .jpeg,
                                         to: run.appending(path: "negative.jpg"), metadata: metadata)
                     }
-                    if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(scene, maxLongSide: 960) , colorSpace: SceneDecoder.display) {
+                    if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(input.scene, maxLongSide: 960), colorSpace: SceneDecoder.display) {
                         try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
                     }
                     film = try FilmMovieWriter(url: audioTrack == nil ? movieURL : pictureURL,
                                                width: developed.width, height: developed.height,
                                                frameRate: recipe.frameRate, start: time)
                 }
+                if verifyPixels {
+                    let bytes = Data(bytesNoCopy: developed.scan.contents(), count: developed.width * developed.height * 4, deallocator: .none)
+                    pixelDigests.append(SHA256.hash(data: bytes).description)
+                }
                 guard let film else { throw FilmError.message("The developed film could not be written.") }
-                // The scan buffer is not touched again by the actor until the next frame is developed.
-                nonisolated(unsafe) let scan = developed.scan
-                try await film.append(scan, width: developed.width, height: developed.height, at: time)
+                // Wait for the previous append so encoding order and timestamps remain exact.
+                try await waitForWriter(writing)
+                writing = Task {
+                    try await film.append(developed.scan, width: developed.width, height: developed.height, at: time)
+                }
+                if !pipelined {
+                    try await waitForWriter(writing)
+                    writing = nil
+                    decoding = readNext()
+                }
                 index += 1
             }
+            try await waitForWriter(writing)
+            writing = nil
+            if verifyPixels { try Self.writeJSON(pixelDigests, to: run.appending(path: "video-pixel-digests.json")) }
+            report.stages["Video frame processing seconds"] = Date().timeIntervalSince(processingStart)
+            report.stages["Concurrent development frames"] = Double(depth)
+            try Task.checkCancellation()
             guard reader.status != .failed else {
                 throw reader.error ?? FilmError.message("The original video stopped decoding.")
             }
@@ -755,6 +850,12 @@ extension Developer {
             try Self.writeReport(report, to: reportURL)
             return report
         } catch {
+            decoding?.cancel()
+            developing.forEach { $0.cancel() }
+            writing?.cancel()
+            _ = await decoding?.result
+            for pending in developing { _ = await pending.result }
+            _ = await writing?.result
             film?.cancel()
             try? FileManager.default.removeItem(at: pictureURL)
             try? FileManager.default.removeItem(at: movieURL)
@@ -838,8 +939,12 @@ final class FilmMovieWriter: @unchecked Sendable {
     }
 
     func append(_ scan: any MTLBuffer, width: Int, height: Int, at time: CMTime) async throws {
+        try Task.checkCancellation()
         try await waitUntilReady()
-        guard let pool = adaptor.pixelBufferPool else { throw FilmError.message("The developed film could not be written.") }
+        try Task.checkCancellation()
+        guard let pool = adaptor.pixelBufferPool else {
+            throw writer.error ?? FilmError.message("The video encoder pixel buffer pool is unavailable (writer status \(writer.status.rawValue)).")
+        }
         var target: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess, let target else {
             throw FilmError.message("There is insufficient memory to write the developed film.")

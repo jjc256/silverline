@@ -154,6 +154,21 @@ import simd
         let started = Date()
         let result = try await Developer(resources: resources).renderVideo(frame: frame, directory: folder, run: run, settings: settings,
                                                                           report: report, sourceOverride: movie) { _ in }
+        var referenceDigests: [String]?
+        for mode in [0, 1, 2, 3] {
+            let comparison = folder.appending(path: "comparison-\(mode)")
+            try FileManager.default.createDirectory(at: comparison, withIntermediateDirectories: true)
+            let comparisonReport = try await Developer(resources: resources).renderVideo(frame: frame, directory: folder,
+                run: comparison, settings: settings, report: report, sourceOverride: movie, maxFrames: 12,
+                concurrency: mode, verifyPixels: true) { _ in }
+            let digests = try JSONDecoder().decode([String].self, from: Data(contentsOf: comparison.appending(path: "video-pixel-digests.json")))
+            guard digests.count == 12, comparisonReport.automaticBalanceEV == result.automaticBalanceEV,
+                  referenceDigests == nil || referenceDigests == digests else {
+                throw FilmError.message("Concurrent video development changed the developed pixels or exposure.")
+            }
+            referenceDigests = digests
+            print("Scheduling mode", mode, "identical", digests.count, "frames")
+        }
         let film = AVURLAsset(url: run.appending(path: "film.mov"))
         let filmTrack = try await film.loadTracks(withMediaType: .video).first!
         let filmReader = try AVAssetReader(asset: film)
