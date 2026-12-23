@@ -48,7 +48,7 @@ enum FrameSync: Equatable, Sendable {
 }
 
 /// Keeps the Light Table backed up to Google Drive. Changed frames upload on their own,
-/// frames can be removed from the iPhone and downloaded again, and frames that exist
+/// downloads can be removed to free space and brought back, and frames that exist
 /// only in Drive appear in the Light Table. Deleting from Drive is always explicit.
 @MainActor @Observable final class DriveSync {
     nonisolated static let taskIdentifier = "local.silverline.drive-sync"
@@ -73,10 +73,25 @@ enum FrameSync: Equatable, Sendable {
     var useCellular: Bool {
         didSet { UserDefaults.standard.set(useCellular, forKey: Keys.cellular); kick(after: .zero) }
     }
+    /// Removes downloads of long-unopened backed-up frames when the iPhone is low on space.
+    var optimize: Bool {
+        didSet { UserDefaults.standard.set(optimize, forKey: Keys.optimize); if optimize { kick(after: .zero) } }
+    }
+    /// Frames on screen now; never optimized away.
+    var viewing: Set<UUID> = []
+    private var keep: Set<UUID>
+    private var lastOpened: [String: Date]
+
+    /// Free space Optimize iPhone Storage keeps available.
+    static let reserve: Int64 = 5_000_000_000
+    /// Frames opened this recently keep their downloads.
+    static let recentDays = 3
+    var reserveText: String { ByteCountFormatter.string(fromByteCount: Self.reserve, countStyle: .file) }
 
     private enum Keys {
         static let automatic = "driveAutomaticBackup", cellular = "driveUseCellular"
         static let deleted = "driveDeletedFrames", collected = "driveLastCleanup"
+        static let optimize = "driveOptimizeStorage", keep = "driveKeepOnIPhone", opened = "frameLastOpened"
     }
     private var again = false
     /// A manual backup in progress, and whether it may use cellular data.
@@ -93,6 +108,9 @@ enum FrameSync: Equatable, Sendable {
         automatic = defaults.object(forKey: Keys.automatic) as? Bool ?? true
         useCellular = defaults.bool(forKey: Keys.cellular)
         deleted = Set((defaults.stringArray(forKey: Keys.deleted) ?? []).compactMap(UUID.init))
+        optimize = defaults.bool(forKey: Keys.optimize)
+        keep = Set((defaults.stringArray(forKey: Keys.keep) ?? []).compactMap(UUID.init))
+        lastOpened = (defaults.dictionary(forKey: Keys.opened) as? [String: Date]) ?? [:]
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied, expensive = path.isExpensive
             Task { @MainActor in
@@ -260,6 +278,7 @@ enum FrameSync: Equatable, Sendable {
             }
             for id in states.keys where !library.frames.contains(where: { $0.id == id }) { states[id] = nil }
             FrameBackup.digests.save()
+            await optimizeStorage(snapshot)
             if messages.isEmpty, uploadsAllowed, remaining == 0 { snapshot = await cleanUp(snapshot, backup: backup) }
             cloud = snapshot
             lastSynced = Date()
@@ -294,10 +313,58 @@ enum FrameSync: Equatable, Sendable {
         return cleaned
     }
 
+    // MARK: Storage
+
+    func keeps(_ id: UUID) -> Bool { keep.contains(id) }
+
+    func setKeep(_ id: UUID, _ value: Bool) {
+        if value { keep.insert(id) } else { keep.remove(id) }
+        UserDefaults.standard.set(keep.map(\.uuidString), forKey: Keys.keep)
+    }
+
+    func opened(_ id: UUID) {
+        lastOpened[id.uuidString] = Date()
+        UserDefaults.standard.set(lastOpened, forKey: Keys.opened)
+    }
+
+    nonisolated static func freeSpace(at url: URL) -> Int64? {
+        try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+    }
+
+    /// Removes downloads of the least recently opened frames whose current files are
+    /// verified in Drive until free space is back above the reserve. Only downloads are
+    /// removed: every frame stays in the Light Table and in Drive.
+    private func optimizeStorage(_ snapshot: DriveLibrary) async {
+        guard optimize, let free = Self.freeSpace(at: library.directory), free < Self.reserve else { return }
+        let recent = Date().addingTimeInterval(-Double(Self.recentDays) * 86_400)
+        let candidates = library.frames.filter { frame in
+            !frame.driveOnly && !keep.contains(frame.id) && !viewing.contains(frame.id) && states[frame.id] == .synced
+                && library.active != frame.id && frame.state != .developing && frame.state != .queued
+                && (lastOpened[frame.id.uuidString] ?? frame.date) < recent
+        }.sorted { (lastOpened[$0.id.uuidString] ?? $0.date) < (lastOpened[$1.id.uuidString] ?? $1.date) }
+        let directory = library.directory
+        var removed = 0
+        for frame in candidates {
+            guard let free = Self.freeSpace(at: directory), free < Self.reserve, optimize else { break }
+            // Confirm again that exactly these files are in Drive; the frame may have changed.
+            guard let prepared = try? await Task.detached(priority: .utility, operation: { try FrameBackup.prepare(frame: frame, library: directory) }).value,
+                  let version = snapshot.current(prepared.header), !viewing.contains(frame.id),
+                  library.frames.first(where: { $0.id == frame.id })?.state == frame.state else { continue }
+            do {
+                try library.offloadToDrive(frame: frame.id, version: version.id)
+                states[frame.id] = .driveOnly
+                removed += 1
+            } catch { continue }
+        }
+        if removed > 0 { lastOptimized = (removed, Date()) }
+    }
+
+    private(set) var lastOptimized: (count: Int, date: Date)?
+
     // MARK: Frame actions
 
     /// Frees the iPhone copy of frames whose current files are verified in Drive.
-    func removeFromIPhone(_ ids: [UUID]) async {
+    func removeDownloads(_ ids: [UUID]) async {
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
         do {
             guard let snapshot = try await backup.library(create: false) else { throw FilmError.message("Nothing is backed up to Google Drive yet.") }
@@ -313,7 +380,7 @@ enum FrameSync: Equatable, Sendable {
                     states[id] = .driveOnly
                 } catch { library.notice = error.localizedDescription; skipped += 1 }
             }
-            if skipped > 0 { library.notice = "\(skipped) frames stayed on the iPhone because their latest changes are not in Google Drive yet." }
+            if skipped > 0 { library.notice = "\(skipped) frames kept their downloads because their latest changes are not in Google Drive yet." }
         } catch { library.notice = error.localizedDescription }
     }
 

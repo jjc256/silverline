@@ -37,7 +37,16 @@ struct GoogleDriveView: View {
                         }
                         .disabled(sync.current != nil || !sync.online)
                     } header: { Text("Backup") } footer: {
-                        Text("With automatic backup on, new and changed frames upload on their own, while Silverline is open and overnight while charging on Wi-Fi. Each frame is recorded only after Drive confirms every file's checksum. Remove frames from the iPhone in the Light Table to free space; they stay in the Light Table and download when you open them.")
+                        Text("With automatic backup on, new and changed frames upload on their own, while Silverline is open and overnight while charging on Wi-Fi. Each frame is recorded only after Drive confirms every file's checksum. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
+                    }
+                    Section {
+                        Toggle("Optimize iPhone Storage", isOn: $sync.optimize)
+                        if let last = sync.lastOptimized {
+                            Text("Removed \(last.count) downloads \(last.date.formatted(.relative(presentation: .named))) to free space.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        Text("When free space drops below \(sync.reserveText), Silverline removes downloads of the backed-up frames you have not opened for the longest, until there is room again. Nothing is deleted from Google Drive. Frames opened in the last \(DriveSync.recentDays) days and frames marked Keep on iPhone keep their downloads.")
                     }
                     Section("Restore") {
                         NavigationLink("Browse backups and older versions") { DriveBackupBrowser(library: library) }
@@ -115,7 +124,7 @@ struct DriveBackupBrowser: View {
             Section {
                 Toggle("Show older versions", isOn: $previousVersions)
                     .onChange(of: previousVersions) { _, _ in selected.formIntersection(Set(versions.map(\.id))) }
-            } footer: { Text("Restoring makes a separate copy in the Light Table. To bring back a frame you removed from the iPhone, open it in the Light Table instead.") }
+            } footer: { Text("Restoring makes a separate copy in the Light Table. To bring back a frame whose download you removed, open it in the Light Table instead.") }
             if versions.isEmpty { Text(sync.reading != nil ? "Reading backups…" : "No backups found.").foregroundStyle(.secondary) }
             ForEach(versions) { version in
                 Button {

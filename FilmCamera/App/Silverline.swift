@@ -1206,15 +1206,21 @@ private struct LightTable: View {
                                 NavigationLink(value: frame.id) { tile(frame) }.buttonStyle(.plain)
                                     .contextMenu {
                                         if frame.driveOnly {
-                                            Button("Download to iPhone", systemImage: "icloud.and.arrow.down") {
+                                            Button("Download", systemImage: "icloud.and.arrow.down") {
                                                 Task { await sync.download(frame.id) }
                                             }
                                         } else if sync.state(frame.id) == .synced {
-                                            Button("Remove from iPhone", systemImage: "icloud.and.arrow.up") {
+                                            Button("Remove download", systemImage: "icloud.and.arrow.up") {
                                                 offloading = [frame.id]
                                                 confirmingOffload = true
                                             }
                                             .disabled(library.active == frame.id)
+                                        }
+                                        if !frame.driveOnly && sync.signedIn {
+                                            Button(sync.keeps(frame.id) ? "Allow storage optimization" : "Keep on iPhone",
+                                                   systemImage: sync.keeps(frame.id) ? "pin.slash" : "pin") {
+                                                sync.setKeep(frame.id, !sync.keeps(frame.id))
+                                            }
                                         }
                                         Button("Delete frame", systemImage: "trash", role: .destructive) {
                                             deletion = [frame.id]
@@ -1251,7 +1257,7 @@ private struct LightTable: View {
                     .buttonStyle(.bordered)
                 }
                 if sync.signedIn {
-                    Button("Remove selected from iPhone", systemImage: "icloud.and.arrow.up") {
+                    Button("Remove downloads", systemImage: "icloud.and.arrow.up") {
                         offloading = Array(selection)
                         confirmingOffload = true
                     }
@@ -1328,7 +1334,7 @@ private struct LightTable: View {
                     Task { await sync.deleteEverywhere(ids) }
                 }
                 if deletion.contains(where: { sync.state($0) == .synced }) {
-                    Button("Remove from iPhone only") {
+                    Button("Remove download only") {
                         offloading = deletion
                         deletion = []
                         confirmingOffload = true
@@ -1347,24 +1353,24 @@ private struct LightTable: View {
             }
         } message: {
             if sync.signedIn && deletion.contains(where: { sync.inDrive($0) }) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove from iPhone keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else if deletion.contains(where: isDriveOnly) {
                 Text("Sign in to Google Drive to delete frames that are stored there.")
             } else {
                 Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
             }
         }
-        .confirmationDialog(offloading.count == 1 ? "Remove this frame from the iPhone?" : "Remove \(offloading.count) frames from the iPhone?",
+        .confirmationDialog(offloading.count == 1 ? "Remove this frame's download?" : "Remove downloads of \(offloading.count) frames?",
                             isPresented: $confirmingOffload, titleVisibility: .visible) {
-            Button("Remove from iPhone") {
+            Button("Remove download") {
                 let ids = offloading
                 offloading = []
                 selection.removeAll()
                 selecting = false
-                Task { await sync.removeFromIPhone(ids) }
+                Task { await sync.removeDownloads(ids) }
             }
         } message: {
-            Text("Frames stay in the Light Table and in Google Drive. Open one to download it again. Frames with changes not yet in Google Drive stay on the iPhone.")
+            Text("Only a thumbnail and the frame's settings stay on the iPhone. Frames stay in the Light Table and in Google Drive; open one to download it again. Frames with changes not yet in Google Drive keep their download.")
         }
     }
 
@@ -1684,11 +1690,16 @@ private struct FrameView: View {
                         }
                     }
                     if frame.originalCanBeArchived { originalStorage(frame) }
+                    if sync.signedIn && sync.optimize {
+                        Toggle("Keep on iPhone", isOn: Binding(get: { sync.keeps(id) }, set: { sync.setKeep(id, $0) }))
+                        Text("Optimize iPhone Storage never removes this frame's download.").font(.caption).foregroundStyle(.secondary)
+                    }
                     Button("Delete frame", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                         .disabled(library.active == id || savingPhoto)
                 }
                 .padding(18)
                 .onAppear {
+                    sync.opened(id)
                     settings = frame.settings.editable
                     stockID = frame.stock.id
                 }
@@ -1712,6 +1723,8 @@ private struct FrameView: View {
         }
         .navigationTitle("Frame")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { sync.viewing.insert(id) }
+        .onDisappear { sync.viewing.remove(id); sync.opened(id) }
         .confirmationDialog("Delete this frame?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             if sync.signedIn && sync.inDrive(id) {
                 Button("Delete everywhere", role: .destructive) {
@@ -1719,7 +1732,7 @@ private struct FrameView: View {
                     Task { await sync.deleteEverywhere([id]) }
                 }
                 if sync.state(id) == .synced {
-                    Button("Remove from iPhone only") { Task { await sync.removeFromIPhone([id]) } }
+                    Button("Remove download only") { Task { await sync.removeDownloads([id]) } }
                 }
             } else if library.frames.first(where: { $0.id == id })?.driveOnly != true {
                 Button("Delete from Silverline", role: .destructive) {
@@ -1731,7 +1744,7 @@ private struct FrameView: View {
             }
         } message: {
             if sync.signedIn && sync.inDrive(id) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove from iPhone keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else {
                 Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
             }
@@ -1790,7 +1803,7 @@ private struct FrameView: View {
             } else {
                 Label("This frame is in Google Drive. Download it to view the full scan, develop or export it.", systemImage: "icloud")
                     .font(.subheadline).foregroundStyle(.secondary)
-                Button("Download to iPhone", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
+                Button("Download", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
                     .buttonStyle(.borderedProminent)
                     .disabled(!sync.signedIn)
                 if !sync.signedIn { Text("Sign in to Google Drive from the Light Table menu first.").font(.caption).foregroundStyle(.secondary) }

@@ -420,7 +420,7 @@ struct Frame: Codable, Identifiable, Sendable {
         guard var frame = frames.first(where: { $0.id == id }), !frame.driveOnly else { return }
         guard active != id, frame.state != .developing, frame.state != .queued,
               frame.finishedID.map({ retainedRuns[$0] == nil }) ?? true else {
-            throw FilmError.message("Wait for development to finish before removing this frame from the iPhone.")
+            throw FilmError.message("Wait for development to finish before removing its download.")
         }
         let folder = frame.folder(in: directory)
         let developed = frame.finishedID.map { run in
