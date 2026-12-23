@@ -44,17 +44,17 @@ enum FrameBackup {
         let header: Header
     }
 
-    private static func encode<T: Encodable>(_ value: T) throws -> Data {
+    static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(value)
     }
 
-    private static func digest(_ data: Data) -> String {
+    static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func digestFile(_ url: URL) throws -> (Int64, String) {
+    static func digestFile(_ url: URL) throws -> (Int64, String) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var sha = SHA256(), count: Int64 = 0
@@ -66,7 +66,7 @@ enum FrameBackup {
         return (count, sha.finalize().map { String(format: "%02x", $0) }.joined())
     }
 
-    private static func safePath(_ path: String) -> Bool {
+    static func safePath(_ path: String) -> Bool {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         return !path.contains("\\") && components.count <= 3 && components.allSatisfy {
             !$0.isEmpty && $0 != "." && $0 != ".." && !$0.hasPrefix(".") && !$0.contains("\0")
@@ -125,7 +125,7 @@ enum FrameBackup {
         return Prepared(folder: folder, header: header)
     }
 
-    private static func validateFiles(_ frame: Frame, paths: Set<String>) throws {
+    static func validateFiles(_ frame: Frame, paths: Set<String>) throws {
         guard paths.contains("frame.json") else { throw FilmError.message("The frame record is missing.") }
         if frame.originalAvailable {
             guard paths.contains("Original.\(frame.input.fileExtension)") else { throw FilmError.message("The frame's original is missing.") }
@@ -178,6 +178,11 @@ enum FrameBackup {
         let count = length.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         guard count > 0, count <= maximumHeader, let data = try input.read(upToCount: Int(count)), data.count == Int(count) else { throw FilmError.message("Invalid backup header.") }
         let header = try JSONDecoder().decode(Header.self, from: data)
+        try validateHeader(header)
+        return header
+    }
+
+    static func validateHeader(_ header: Header) throws {
         var total: Int64 = 0
         let paths = Set(header.entries.map(\.path))
         guard paths.count == header.entries.count, paths.contains("frame.json") else { throw FilmError.message("Invalid or duplicate backup paths.") }
@@ -186,7 +191,6 @@ enum FrameBackup {
                   entry.sha256.count == 64 else { throw FilmError.message("Invalid backup entry.") }
             total += entry.bytes
         }
-        return header
     }
 
     static func inspect(_ archive: URL) throws -> Header {

@@ -5,6 +5,7 @@ import PhotosUI
 import CryptoKit
 import SwiftUI
 import UIKit
+@preconcurrency import GoogleSignIn
 import UniformTypeIdentifiers
 
 private let ink = Color.black
@@ -19,6 +20,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
     var body: some Scene {
         WindowGroup {
+            Group {
             #if DEBUG
             if CommandLine.arguments.contains("--benchmark-video"),
                ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil {
@@ -37,7 +39,8 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
                 .tint(amber)
                 .task { await runFixture() }
             #endif
-
+            }
+            .onOpenURL { GIDSignIn.sharedInstance.handle($0) }
         }
     }
     private static var libraryDirectory: URL {
@@ -1224,7 +1227,7 @@ private struct LightTable: View {
             pickedPhotos = []
             Task { await PhotosArchive.importAssets(ids, library: library, stock: stock) }
         }
-        .sheet(isPresented: $showingDriveBackup) { DriveBackupView(library: library) }
+        .sheet(isPresented: $showingDriveBackup) { GoogleDriveView(library: library) }
         .sheet(isPresented: $freeingSpace) {
             FreeSpaceView(library: library)
                 .presentationDetents([.large])
