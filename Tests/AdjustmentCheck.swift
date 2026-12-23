@@ -19,12 +19,12 @@ import Foundation
         let plain = Settings().editable
         precondition(plain.push == 0 && plain.brightnessEV == nil && plain.time == 1, "Default settings changed.")
 
-        // Full travel is 15% in sRGB, signed.
+        // Full travel is 30% in sRGB, signed.
         var level = Settings()
         precondition(level.blackLevel == 0)
         level.blackPoint = 1
         let full = level.blackLevel
-        precondition(abs(full - 0.019607) < 0.0001, "Unexpected black level \(full).")
+        precondition(abs(full - 0.073239) < 0.0001, "Unexpected black level \(full).")
         level.blackPoint = -1
         precondition(level.blackLevel == -full)
 
@@ -77,7 +77,7 @@ import Foundation
             let base = try await render(stock, blackPoint: 0)
             let faded = try await render(stock, blackPoint: -1)
             let deep = try await render(stock, blackPoint: 1)
-            precondition(darkest(faded) >= 36, "\(stock.name): faded black is \(darkest(faded)), expected about 38.")
+            precondition(darkest(faded) >= 74, "\(stock.name): faded black is \(darkest(faded)), expected about 77.")
             precondition(darkest(deep) <= darkest(base), "\(stock.name): deeper black point raised the darkest value.")
             precondition(mean(faded) > mean(base) && mean(deep) < mean(base),
                          "\(stock.name): black point moved the image the wrong way.")

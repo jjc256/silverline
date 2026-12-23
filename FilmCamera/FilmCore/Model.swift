@@ -137,10 +137,10 @@ struct Settings: Codable, Sendable {
     var videoStabilizationEnabled: Bool { stabilizeVideo ?? true }
 
     /// Signed linear print level for `blackPoint`: negative lifts black to this
-    /// level, positive maps this level to black. Full travel is 15% in sRGB.
+    /// level, positive maps this level to black. Full travel is 30% in sRGB.
     var blackLevel: Float {
         let amount = min(1, max(-1, blackPoint ?? 0))
-        let encoded = 0.15 * abs(amount)
+        let encoded = 0.3 * abs(amount)
         let linear = encoded <= 0.04045 ? encoded / 12.92 : pow((encoded + 0.055) / 1.055, 2.4)
         return amount < 0 ? -linear : linear
     }
