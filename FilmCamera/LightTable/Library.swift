@@ -89,6 +89,7 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var paused = false
     var notice: String?
     var photosCheckProgress: String?
+    private(set) var backupInProgress = false
     let directory: URL
     private let developer = Developer()
     private var task: Task<Void, Never>?
@@ -370,7 +371,7 @@ struct Frame: Codable, Identifiable, Sendable {
         }
     }
 
-    static let thumbnailName = "thumbnail.jpg"
+    nonisolated static let thumbnailName = "thumbnail.jpg"
 
     private static func thumbnail(of url: URL, maximum: Int) -> Data? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -413,8 +414,49 @@ struct Frame: Codable, Identifiable, Sendable {
 
     func cancelActive() { task?.cancel() }
 
+    func beginBackupOperation() throws {
+        guard active == nil, !backupInProgress, photosCheckProgress == nil else {
+            throw FilmError.message("Wait for development or the Photos operation to finish.")
+        }
+        backupInProgress = true
+    }
+
+    func endBackupOperation() {
+        backupInProgress = false
+        startNext()
+    }
+
+    /// Adopt only a complete, verified staged frame. Existing captures are never replaced.
+    @discardableResult
+    func adoptBackup(_ record: Frame, staged: URL) throws -> Frame {
+        var frame = record
+        var changed = false
+        let manifest = staged.appending(path: "frame.json")
+        if frames.contains(where: { $0.id == frame.id }) || files.fileExists(atPath: frame.folder(in: directory).path) {
+            changed = true
+            let newID = UUID()
+            var fields = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any] ?? [:]
+            fields["id"] = newID.uuidString
+            if frame.originalAvailable { fields.removeValue(forKey: "originalAssetID") }
+            frame = try JSONDecoder().decode(Frame.self, from: JSONSerialization.data(withJSONObject: fields))
+            for run in Set([frame.finishedID, frame.runID].compactMap { $0 }) {
+                let url = staged.appending(path: run.uuidString).appending(path: "report.json")
+                if let data = try? Data(contentsOf: url), var report = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    report["frame"] = newID.uuidString
+                    try JSONSerialization.data(withJSONObject: report).write(to: url, options: .atomic)
+                }
+            }
+        }
+        if frame.state == .queued || frame.state == .developing { frame.state = .paused; changed = true }
+        if changed { try Self.persist(frame, at: manifest) }
+        try files.moveItem(at: staged, to: frame.folder(in: directory))
+        frames.append(frame)
+        frames.sort { $0.date > $1.date }
+        return frame
+    }
+
     private func startNext() {
-        guard !paused, active == nil, var frame = frames.reversed().first(where: { $0.state == .queued }) else { return }
+        guard !paused, !backupInProgress, active == nil, var frame = frames.reversed().first(where: { $0.state == .queued }) else { return }
         let previousReport = frame.runID.flatMap { id -> Report? in
             let url = frame.run(id, in: directory).appending(path: "report.json")
             guard let data = try? Data(contentsOf: url) else { return nil }

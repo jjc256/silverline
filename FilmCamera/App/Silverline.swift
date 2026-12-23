@@ -1099,6 +1099,7 @@ private struct LightTable: View {
     @State private var pickingPhotos = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var freeingSpace = false
+    @State private var showingDriveBackup = false
 
     private var pair: [Frame] {
         library.frames.filter { selection.contains($0.id) }.sorted { $0.date < $1.date }
@@ -1114,6 +1115,7 @@ private struct LightTable: View {
                     Button("Import DNG from Files", systemImage: "folder", action: importDNG)
                     Button("Import RAW from Photos", systemImage: "photo.on.rectangle") { pickingPhotos = true }
                         .disabled(library.photosCheckProgress != nil)
+                    Button("Google Drive backup", systemImage: "externaldrive.badge.icloud") { showingDriveBackup = true }
                     Button("Free up space", systemImage: "externaldrive.badge.minus") { freeingSpace = true }
                         .disabled(library.photosCheckProgress != nil)
                     Button("Check previous Photos saves", systemImage: "checkmark.photo") {
@@ -1222,6 +1224,7 @@ private struct LightTable: View {
             pickedPhotos = []
             Task { await PhotosArchive.importAssets(ids, library: library, stock: stock) }
         }
+        .sheet(isPresented: $showingDriveBackup) { DriveBackupView(library: library) }
         .sheet(isPresented: $freeingSpace) {
             FreeSpaceView(library: library)
                 .presentationDetents([.large])

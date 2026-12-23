@@ -19,6 +19,12 @@
 			<key>UTTypeTagSpecification</key>
 			<dict/>
 		</dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>app.silverline.frame-backup</string>
+            <key>UTTypeDescription</key><string>Silverline Frame Backup</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>slframe</string></array></dict>
+        </dict>
 	</array>
 </dict>
 </plist>

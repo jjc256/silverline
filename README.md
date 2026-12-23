@@ -54,6 +54,14 @@ Use **Free up space** in the Light Table menu to store frames in Photos and in a
 - **What stays on the iPhone:** HDR brackets, multiple exposures and Bayer videos need files that Photos can't store.
 - **Importing:** **Import RAW from Photos** adds RAW photos as new frames. A photo that is a removed Silverline original returns to its own frame.
 
+## Google Drive backup
+
+Open the Light Table menu and select **Google Drive backup**. In the Google Drive iPhone app, sign in, then enable Google Drive under Locations in Files. Choose or create a backup folder in Drive using Silverline's folder picker. Back up all frames or a selected subset. Each changed frame becomes a separate `.slframe` archive containing the local original, metadata, sidecars and latest locally available development; unchanged frame versions are skipped. The small companion `.slindex` files provide thumbnails and version metadata. The app verifies the copied archive's SHA-256, and Google Drive's Files provider handles the subsequent upload. Check the Drive app for cloud sync completion.
+
+Refresh the backup list to browse versions and select individual frames to restore. Each archive's file checksums are verified before the frame is adopted into the local library. An existing frame is restored as a separate copy. If the Drive provider cannot grant folder access, use **Export backup files via Files** and **Choose individual backup files** instead. Archived or missing originals and developments retain their metadata and available local files; a scan-only backup cannot recreate a missing RAW file.
+
+The portable format contains the `SLFRAME1` magic, an eight-byte big-endian JSON header length, a JSON table of relative paths, sizes and SHA-256 digests, and the concatenated file bytes. `Tests/FrameBackupCheck.swift` exercises it using a local copy of an existing Silverline library.
+
 ## Film stocks
 
 Start with **Kodak Gold 200** for general photos, then redevelop the same capture with another stock to compare.
