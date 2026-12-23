@@ -10,6 +10,7 @@ struct DriveFile: Codable, Sendable {
     let size: String?
     let sha256Checksum: String?
     let appProperties: [String: String]?
+    var createdTime: Date? = nil
 
     func matches(_ entry: FrameBackup.Entry) -> Bool {
         size.flatMap(Int64.init) == entry.bytes && sha256Checksum?.lowercased() == entry.sha256
@@ -35,6 +36,8 @@ struct DriveLibrary: Sendable {
     let dataFolder: String
     var blobs: [String: [DriveFile]]
     var versions: [DriveFrameVersion]
+    /// Version files that could not be read. Their stored files are never deleted.
+    var unreadable = 0
 
     func blob(for entry: FrameBackup.Entry, preferred: String? = nil) -> DriveFile? {
         let matches = blobs[entry.sha256, default: []].filter { $0.matches(entry) }
@@ -49,6 +52,24 @@ protocol DriveStore: Sendable {
     func createFolder(name: String, parent: String?, properties: [String: String]) async throws -> DriveFile
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile
     func download(id: String, to destination: URL) async throws
+    func delete(id: String) async throws
+}
+
+extension DriveLibrary {
+    /// A complete version with exactly these files is already in Drive.
+    func current(_ header: FrameBackup.Header) -> DriveFrameVersion? {
+        versions.first { $0.complete && $0.header.frameID == header.frameID && $0.header.fingerprint == header.fingerprint }
+    }
+
+    /// The newest complete version of each frame.
+    var latest: [UUID: DriveFrameVersion] {
+        var result: [UUID: DriveFrameVersion] = [:]
+        for version in versions where version.complete {
+            if let known = result[version.header.frameID], known.manifest.backedUpAt >= version.manifest.backedUpAt { continue }
+            result[version.header.frameID] = version
+        }
+        return result
+    }
 }
 
 actor GoogleDriveAPI: DriveStore {
@@ -56,7 +77,7 @@ actor GoogleDriveAPI: DriveStore {
     private let session: URLSession
     private let baseURL = URL(string: "https://www.googleapis.com/drive/v3/")!
     private let uploadURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files")!
-    private let fields = "id,name,mimeType,size,sha256Checksum,appProperties"
+    private let fields = "id,name,mimeType,size,sha256Checksum,appProperties,createdTime"
     private let chunkBytes = 8 * 1024 * 1024
     private let singleRequestBytes = 5 * 1024 * 1024
 
@@ -77,6 +98,22 @@ actor GoogleDriveAPI: DriveStore {
         request.setValue("Bearer \(try await token())", forHTTPHeaderField: "Authorization")
         return request
     }
+
+    private let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { value in
+            let text = try value.singleValueContainer().decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let date = formatter.date(from: text) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: value.codingPath, debugDescription: "Invalid date"))
+            }
+            return date
+        }
+        return decoder
+    }()
 
     private func checked(_ response: URLResponse, data: Data, allowed: Set<Int> = [200, 201, 204]) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else { throw FilmError.message("Google Drive returned an invalid response.") }
@@ -102,7 +139,7 @@ actor GoogleDriveAPI: DriveStore {
             let req = try await request(url(baseURL.appendingPathComponent("files"), query: parameters))
             let (data, response) = try await session.data(for: req)
             _ = try checked(response, data: data)
-            let page = try JSONDecoder().decode(Page.self, from: data)
+            let page = try decoder.decode(Page.self, from: data)
             result.append(contentsOf: page.files)
             pageToken = page.nextPageToken
             try Task.checkCancellation()
@@ -123,11 +160,11 @@ actor GoogleDriveAPI: DriveStore {
         req.httpBody = try JSONEncoder().encode(Metadata(name: name, mimeType: "application/vnd.google-apps.folder", parents: parent.map { [$0] }, appProperties: properties))
         let (data, response) = try await session.data(for: req)
         _ = try checked(response, data: data)
-        return try JSONDecoder().decode(DriveFile.self, from: data)
+        return try decoder.decode(DriveFile.self, from: data)
     }
 
     private func verified(_ data: Data, expectedBytes: Int64, expectedSHA256: String) throws -> DriveFile {
-        let uploaded = try JSONDecoder().decode(DriveFile.self, from: data)
+        let uploaded = try decoder.decode(DriveFile.self, from: data)
         guard uploaded.size.flatMap(Int64.init) == expectedBytes, uploaded.sha256Checksum?.lowercased() == expectedSHA256 else {
             throw FilmError.message("Drive's checksum did not match the original file. The frame was not committed.")
         }
@@ -186,6 +223,12 @@ actor GoogleDriveAPI: DriveStore {
             offset = next
         } while offset < expectedBytes
         throw FilmError.message("Drive did not confirm that the upload finished.")
+    }
+
+    func delete(id: String) async throws {
+        let req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: [:]), method: "DELETE")
+        let (data, response) = try await session.data(for: req)
+        _ = try checked(response, data: data, allowed: [200, 204, 404])
     }
 
     func download(id: String, to destination: URL) async throws {
@@ -253,8 +296,8 @@ actor DriveFrameBackup {
         else if create { dataFolder = try await store.createFolder(name: "Frame Data", parent: root.id, properties: [tag: dataKind]) }
         else { return nil }
         async let objectList = store.list(query: children(dataFolder.id, kind: blobKind))
-        let files = try await store.list(query: children(root.id, kind: frameKind))
-            .filter { $0.size.flatMap(Int64.init).map { $0 > 0 && $0 <= 4 * 1024 * 1024 } ?? false }
+        let listed = try await store.list(query: children(root.id, kind: frameKind))
+        let files = listed.filter { $0.size.flatMap(Int64.init).map { $0 > 0 && $0 <= 4 * 1024 * 1024 } ?? false }
         var manifests: [(DriveFile, DriveFrameManifest)] = []
         var fetch: [DriveFile] = []
         for file in files {
@@ -288,6 +331,7 @@ actor DriveFrameBackup {
         let objects = try await objectList
         let blobs = Dictionary(grouping: objects.filter { $0.appProperties?["sha256"] != nil }) { $0.appProperties!["sha256"]! }
         var library = DriveLibrary(root: root.id, dataFolder: dataFolder.id, blobs: blobs, versions: [])
+        library.unreadable = listed.count - manifests.count
         for (file, manifest) in manifests {
             let complete = manifest.header.entries.allSatisfy { library.blob(for: $0, preferred: manifest.blobs[$0.sha256]) != nil }
             library.versions.append(DriveFrameVersion(id: file.id, manifest: manifest, complete: complete))
@@ -346,6 +390,69 @@ actor DriveFrameBackup {
         if let written = try? Data(contentsOf: temporary) { remember(written, for: version) }
         library.versions.insert(DriveFrameVersion(id: version.id, manifest: manifest, complete: true), at: 0)
         return BackupResult(library: library, filesUploaded: uploaded, bytesUploaded: total, skipped: false)
+    }
+
+    /// The backed-up frame record of a version, without downloading its other files.
+    func record(_ version: DriveFrameVersion, in library: DriveLibrary) async throws -> Frame {
+        guard let entry = version.header.entries.first(where: { $0.path == "frame.json" }),
+              let object = library.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) else {
+            throw FilmError.message("The frame record is missing from Google Drive.")
+        }
+        let scratch = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try await store.download(id: object.id, to: scratch)
+        let data = try Data(contentsOf: scratch)
+        guard Int64(data.count) == entry.bytes, FrameBackup.digest(data) == entry.sha256 else {
+            throw FilmError.message("Downloaded backup file failed checksum verification.")
+        }
+        let frame = try JSONDecoder().decode(Frame.self, from: data)
+        guard frame.id == version.header.frameID else { throw FilmError.message("The frame record does not match the Drive backup.") }
+        return frame
+    }
+
+    /// Deletes every version of a frame and the stored files no other version uses.
+    func deleteFrame(_ id: UUID, in current: DriveLibrary) async throws -> DriveLibrary {
+        var library = current
+        let doomed = library.versions.filter { $0.header.frameID == id }
+        let kept = library.versions.filter { $0.header.frameID != id }
+        let used = Set(kept.flatMap { $0.header.entries.map(\.sha256) })
+        for version in doomed {
+            try await store.delete(id: version.id)
+            remove(version.id)
+        }
+        library.versions = kept
+        guard library.unreadable == 0 else { return library }
+        for sha in Set(doomed.flatMap { $0.header.entries.map(\.sha256) }) where !used.contains(sha) {
+            for object in library.blobs[sha] ?? [] { try await store.delete(id: object.id) }
+            library.blobs[sha] = nil
+        }
+        return library
+    }
+
+    /// Deletes stored files no version refers to, such as Microscope buffers from older
+    /// backups or uploads abandoned mid-frame. Recent files are kept in case another
+    /// device is still committing the version that uses them.
+    func collectGarbage(in current: DriveLibrary, before cutoff: Date) async throws -> (DriveLibrary, Int64) {
+        var library = current
+        guard library.unreadable == 0 else { return (library, 0) }
+        let used = Set(library.versions.flatMap { $0.header.entries.map(\.sha256) })
+        var freed: Int64 = 0
+        for (sha, objects) in library.blobs where !used.contains(sha) {
+            var remaining: [DriveFile] = []
+            for object in objects {
+                if let created = object.createdTime, created < cutoff {
+                    try await store.delete(id: object.id)
+                    freed += object.size.flatMap(Int64.init) ?? 0
+                } else { remaining.append(object) }
+            }
+            library.blobs[sha] = remaining.isEmpty ? nil : remaining
+        }
+        return (library, freed)
+    }
+
+    private func remove(_ versionID: String) {
+        guard let cache else { return }
+        try? FileManager.default.removeItem(at: cache.appending(path: versionID + ".json"))
     }
 
     func restore(_ version: DriveFrameVersion, in library: DriveLibrary, to stage: URL) async throws -> Frame {

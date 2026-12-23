@@ -34,10 +34,15 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var originalMissing: Bool?
     /// A development whose full-size files were removed after saving it to Photos.
     private(set) var archivedRunID: UUID?
+    /// The Google Drive version this frame lives in. Only its record and a thumbnail
+    /// remain on the iPhone; downloading the version restores the complete frame.
+    private(set) var driveVersion: String?
 
     var displayedStock: Stock { finishedStock ?? stock }
     var savedToPhotos: Bool { finishedID != nil && savedRunID == finishedID }
-    var originalAvailable: Bool { originalArchived != true && originalMissing != true }
+    var originalAvailable: Bool { originalArchived != true && originalMissing != true && driveVersion == nil }
+    /// The frame's files are in Google Drive only.
+    var driveOnly: Bool { driveVersion != nil }
     var originalSavedToPhotos: Bool { originalAssetID != nil }
     /// The latest scan is kept only as a thumbnail; the full scan is in Photos.
     var scanArchived: Bool { finishedID != nil && archivedRunID == finishedID }
@@ -56,6 +61,7 @@ struct Frame: Codable, Identifiable, Sendable {
         if !archived { originalMissing = nil }
     }
     mutating func markDevelopmentArchived(_ run: UUID) { archivedRunID = run }
+    mutating func markDriveOnly(_ version: String?) { driveVersion = version }
 
     mutating func preservePhotosSave(from current: Frame) {
         savedRunID = current.savedRunID
@@ -241,7 +247,8 @@ struct Frame: Codable, Identifiable, Sendable {
         for id in ids {
             guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing else { continue }
             guard frame.originalAvailable else {
-                notice = frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Restore the original from Photos before developing this frame again."
+                notice = frame.driveOnly ? "Download this frame from Google Drive before developing it again."
+                    : frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Restore the original from Photos before developing this frame again."
                 continue
             }
             if restart || settings != nil || stock != nil || frame.state == .developed {
@@ -317,7 +324,7 @@ struct Frame: Codable, Identifiable, Sendable {
 
     /// Puts an original back from a file the caller fetched from Photos.
     func restoreOriginal(frame id: UUID, from file: URL, assetID: String?) throws {
-        guard var frame = frames.first(where: { $0.id == id }), !frame.originalAvailable else { return }
+        guard var frame = frames.first(where: { $0.id == id }), !frame.originalAvailable, !frame.driveOnly else { return }
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size > 0 else { throw FilmError.message("The original from Photos is empty.") }
         try checkStorage(Int64(size) + 20_000_000)
@@ -405,6 +412,79 @@ struct Frame: Codable, Identifiable, Sendable {
         frames.removeAll { $0.id == id }
         // A restart can finish cleanup if the app exits after the atomic move.
         try? files.removeItem(at: tombstone)
+    }
+
+    /// Keeps only the frame record and a thumbnail once the caller has verified that
+    /// Drive `version` holds this frame's current files. Downloading restores it.
+    func offloadToDrive(frame id: UUID, version: String) throws {
+        guard var frame = frames.first(where: { $0.id == id }), !frame.driveOnly else { return }
+        guard active != id, frame.state != .developing, frame.state != .queued,
+              frame.finishedID.map({ retainedRuns[$0] == nil }) ?? true else {
+            throw FilmError.message("Wait for development to finish before removing this frame from the iPhone.")
+        }
+        let folder = frame.folder(in: directory)
+        let developed = frame.finishedID.map { run in
+            ["scan.heic", Self.thumbnailName, "scan.jpg", "linear.jpg"].map { frame.run(run, in: directory).appending(path: $0) }
+        } ?? []
+        if let source = (developed + [folder.appending(path: "preview.jpg")]).first(where: { files.fileExists(atPath: $0.path) }),
+           let thumbnail = Self.thumbnail(of: source, maximum: 900) {
+            try thumbnail.write(to: folder.appending(path: Self.thumbnailName), options: .atomic)
+        }
+        // Commit the record first so an interruption never claims files that are gone.
+        frame.markDriveOnly(version)
+        try save(frame)
+        for child in (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        where !["frame.json", Self.thumbnailName].contains(child.lastPathComponent) {
+            try? files.removeItem(at: child)
+        }
+    }
+
+    /// Adds a frame that exists only in Google Drive, from its backed-up record.
+    func addDrivePlaceholder(_ record: Frame, version: String, thumbnail: Data?) throws {
+        guard !frames.contains(where: { $0.id == record.id }) else { return }
+        var frame = record
+        if frame.state == .queued || frame.state == .developing { frame.state = .paused }
+        frame.markDriveOnly(version)
+        let folder = frame.folder(in: directory)
+        guard !files.fileExists(atPath: folder.path) else { return }
+        let stage = directory.appending(path: ".placeholder-\(frame.id.uuidString)")
+        try? files.removeItem(at: stage)
+        try files.createDirectory(at: stage, withIntermediateDirectories: false)
+        if let thumbnail { try thumbnail.write(to: stage.appending(path: Self.thumbnailName)) }
+        try Self.persist(frame, at: stage.appending(path: "frame.json"))
+        try files.moveItem(at: stage, to: folder)
+        frames.append(frame)
+        frames.sort { $0.date > $1.date }
+    }
+
+    /// Points a Drive-only frame at a newer version, for example one backed up from another device.
+    func updateDriveVersion(frame id: UUID, version: String) throws {
+        guard var frame = frames.first(where: { $0.id == id }), frame.driveOnly, frame.driveVersion != version else { return }
+        frame.markDriveOnly(version)
+        try save(frame)
+    }
+
+    /// Replaces a Drive-only frame with its complete, verified download.
+    func adoptDownload(_ record: Frame, staged: URL) throws {
+        guard let current = frames.first(where: { $0.id == record.id }), current.driveOnly else {
+            throw FilmError.message("This frame is already on the iPhone.")
+        }
+        var frame = record
+        frame.markDriveOnly(nil)
+        if frame.state == .queued || frame.state == .developing {
+            frame.state = .paused
+            try Self.persist(frame, at: staged.appending(path: "frame.json"))
+        }
+        let folder = frame.folder(in: directory)
+        let tombstone = directory.appending(path: ".deleted-\(frame.id.uuidString)")
+        try? files.removeItem(at: tombstone)
+        try files.moveItem(at: folder, to: tombstone)
+        do { try files.moveItem(at: staged, to: folder) } catch {
+            try? files.moveItem(at: tombstone, to: folder)
+            throw error
+        }
+        try? files.removeItem(at: tombstone)
+        if let index = frames.firstIndex(where: { $0.id == frame.id }) { frames[index] = frame }
     }
 
     func toggleQueue() {

@@ -14,9 +14,18 @@ private let paper = Color.white
 private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
 @main struct Silverline: App {
-    @State private var library = Library(directory: Self.libraryDirectory)
+    @State private var library: Library
+    @State private var sync: DriveSync
     @State private var camera = Camera()
+    @Environment(\.scenePhase) private var scenePhase
     private let stocks = (try? Stock.load()) ?? []
+
+    init() {
+        let library = Library(directory: Self.libraryDirectory)
+        _library = State(initialValue: library)
+        _sync = State(initialValue: DriveSync(library: library))
+        DriveSync.registerBackgroundTask()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -41,6 +50,13 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
             #endif
             }
             .onOpenURL { GIDSignIn.sharedInstance.handle($0) }
+            .environment(sync)
+            .task { await sync.restoreSignIn() }
+            .onChange(of: DriveSync.signature(library.frames)) { _, _ in sync.kick() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { sync.kick(after: .zero) }
+                if phase == .background { sync.enteredBackground() }
+            }
         }
     }
     private static var libraryDirectory: URL {
@@ -1103,6 +1119,11 @@ private struct LightTable: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var freeingSpace = false
     @State private var showingDriveBackup = false
+    @State private var offloading: [UUID] = []
+    @State private var confirmingOffload = false
+    @Environment(DriveSync.self) private var sync
+
+    private func isDriveOnly(_ id: UUID) -> Bool { library.frames.first { $0.id == id }?.driveOnly == true }
 
     private var pair: [Frame] {
         library.frames.filter { selection.contains($0.id) }.sorted { $0.date < $1.date }
@@ -1143,6 +1164,13 @@ private struct LightTable: View {
                     Text(checking).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if DriveSignIn.configured {
+                Button { showingDriveBackup = true } label: {
+                    DriveSyncSummary().font(.caption).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Google Drive backup settings")
+            }
             if let progress = library.progress {
                 ProgressBlock(progress: progress)
             } else {
@@ -1177,6 +1205,17 @@ private struct LightTable: View {
                             } else {
                                 NavigationLink(value: frame.id) { tile(frame) }.buttonStyle(.plain)
                                     .contextMenu {
+                                        if frame.driveOnly {
+                                            Button("Download to iPhone", systemImage: "icloud.and.arrow.down") {
+                                                Task { await sync.download(frame.id) }
+                                            }
+                                        } else if sync.state(frame.id) == .synced {
+                                            Button("Remove from iPhone", systemImage: "icloud.and.arrow.up") {
+                                                offloading = [frame.id]
+                                                confirmingOffload = true
+                                            }
+                                            .disabled(library.active == frame.id)
+                                        }
                                         Button("Delete frame", systemImage: "trash", role: .destructive) {
                                             deletion = [frame.id]
                                             confirmingDeletion = true
@@ -1210,6 +1249,13 @@ private struct LightTable: View {
                         showCombine = true
                     }
                     .buttonStyle(.bordered)
+                }
+                if sync.signedIn {
+                    Button("Remove selected from iPhone", systemImage: "icloud.and.arrow.up") {
+                        offloading = Array(selection)
+                        confirmingOffload = true
+                    }
+                    .disabled(!selection.contains { sync.state($0) == .synced })
                 }
                 Button("Delete selected", systemImage: "trash", role: .destructive) {
                     deletion = Array(selection)
@@ -1273,30 +1319,67 @@ private struct LightTable: View {
         }
         .confirmationDialog(deletion.count == 1 ? "Delete this frame?" : "Delete \(deletion.count) frames?",
                             isPresented: $confirmingDeletion, titleVisibility: .visible) {
-            Button("Delete from Silverline", role: .destructive) {
-                for id in deletion {
-                    do {
-                        try library.delete(id)
-                        selection.remove(id)
-                    } catch { library.notice = error.localizedDescription }
+            let backedUp = deletion.contains { sync.inDrive($0) }
+            if sync.signedIn && backedUp {
+                Button("Delete everywhere", role: .destructive) {
+                    let ids = deletion
+                    selection.subtract(ids)
+                    deletion = []
+                    Task { await sync.deleteEverywhere(ids) }
                 }
-                deletion = []
+                if deletion.contains(where: { sync.state($0) == .synced }) {
+                    Button("Remove from iPhone only") {
+                        offloading = deletion
+                        deletion = []
+                        confirmingOffload = true
+                    }
+                }
+            } else if !deletion.contains(where: isDriveOnly) {
+                Button("Delete from Silverline", role: .destructive) {
+                    for id in deletion {
+                        do {
+                            try library.delete(id)
+                            selection.remove(id)
+                        } catch { library.notice = error.localizedDescription }
+                    }
+                    deletion = []
+                }
             }
         } message: {
-            Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
+            if sync.signedIn && deletion.contains(where: { sync.inDrive($0) }) {
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove from iPhone keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+            } else if deletion.contains(where: isDriveOnly) {
+                Text("Sign in to Google Drive to delete frames that are stored there.")
+            } else {
+                Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
+            }
+        }
+        .confirmationDialog(offloading.count == 1 ? "Remove this frame from the iPhone?" : "Remove \(offloading.count) frames from the iPhone?",
+                            isPresented: $confirmingOffload, titleVisibility: .visible) {
+            Button("Remove from iPhone") {
+                let ids = offloading
+                offloading = []
+                selection.removeAll()
+                selecting = false
+                Task { await sync.removeFromIPhone(ids) }
+            }
+        } message: {
+            Text("Frames stay in the Light Table and in Google Drive. Open one to download it again. Frames with changes not yet in Google Drive stay on the iPhone.")
         }
     }
 
     private func tile(_ frame: Frame) -> some View {
-        let preview = frame.finishedID.map {
-            frame.run($0, in: library.directory).appending(path: frame.scanArchived ? Library.thumbnailName : "scan.heic")
-        } ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
+        let preview = frame.driveOnly ? frame.folder(in: library.directory).appending(path: Library.thumbnailName)
+            : frame.finishedID.map {
+                frame.run($0, in: library.directory).appending(path: frame.scanArchived ? Library.thumbnailName : "scan.heic")
+            } ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
         return VStack(alignment: .leading, spacing: 5) {
             FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
                 .frame(height: 108)
                 .frame(maxWidth: .infinity)
                 .background(.black)
                 .clipped()
+                .overlay(alignment: .bottomTrailing) { CloudBadge(state: sync.state(frame.id)) }
             if frame.state != .captured {
                 Text((stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.subheadline.weight(.medium))
             }
@@ -1305,7 +1388,7 @@ private struct LightTable: View {
                 Label(frame.scanArchived ? "Scan in Photos" : "Saved to Photos", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(amber)
             }
-            if !frame.originalAvailable {
+            if !frame.originalAvailable && !frame.driveOnly {
                 Label(frame.originalMissing == true ? "Original unavailable" : "Original in Photos", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
             }
             if frame.input == .hdr {
@@ -1323,6 +1406,51 @@ private struct LightTable: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
         .background(panel, in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+/// A frame's Google Drive status, drawn over its Light Table thumbnail.
+private struct CloudBadge: View {
+    let state: FrameSync?
+
+    var body: some View {
+        if let symbol {
+            Group {
+                if state == .uploading || state == .downloading {
+                    ProgressView().controlSize(.mini).tint(.white)
+                } else {
+                    Image(systemName: symbol).font(.caption.weight(.semibold))
+                        .foregroundStyle(isFailure ? .orange : .white)
+                }
+            }
+            .frame(width: 24, height: 24)
+            .background(.black.opacity(0.55), in: Circle())
+            .padding(5)
+            .accessibilityLabel(label)
+        }
+    }
+
+    private var isFailure: Bool { if case .failed = state { return true } else { return false } }
+    private var symbol: String? {
+        switch state {
+        case .synced: "checkmark.icloud"
+        case .pending: "icloud.and.arrow.up"
+        case .uploading, .downloading: "arrow.triangle.2.circlepath"
+        case .failed: "exclamationmark.icloud"
+        case .driveOnly: "icloud"
+        case nil: nil
+        }
+    }
+    private var label: String {
+        switch state {
+        case .synced: "Backed up to Google Drive"
+        case .pending: "Waiting to back up"
+        case .uploading: "Backing up"
+        case .downloading: "Downloading"
+        case .failed(let message): "Backup failed: \(message)"
+        case .driveOnly: "In Google Drive only"
+        case nil: ""
+        }
     }
 }
 
@@ -1495,10 +1623,13 @@ private struct FrameView: View {
     @State private var savingPhoto = false
     @State private var choosingOriginal = false
     @State private var chosenOriginal: PhotosPickerItem?
+    @Environment(DriveSync.self) private var sync
 
     var body: some View {
         ScrollView {
-            if let frame = library.frames.first(where: { $0.id == id }) {
+            if let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly {
+                driveOnlyResult(frame).padding(18)
+            } else if let frame = library.frames.first(where: { $0.id == id }) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         Text(frame.finishedID == nil ? "Frame" : (stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
@@ -1582,14 +1713,28 @@ private struct FrameView: View {
         .navigationTitle("Frame")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Delete this frame?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Delete from Silverline", role: .destructive) {
-                do {
-                    try library.delete(id)
+            if sync.signedIn && sync.inDrive(id) {
+                Button("Delete everywhere", role: .destructive) {
                     dismiss()
-                } catch { library.notice = error.localizedDescription }
+                    Task { await sync.deleteEverywhere([id]) }
+                }
+                if sync.state(id) == .synced {
+                    Button("Remove from iPhone only") { Task { await sync.removeFromIPhone([id]) } }
+                }
+            } else if library.frames.first(where: { $0.id == id })?.driveOnly != true {
+                Button("Delete from Silverline", role: .destructive) {
+                    do {
+                        try library.delete(id)
+                        dismiss()
+                    } catch { library.notice = error.localizedDescription }
+                }
             }
         } message: {
-            Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
+            if sync.signedIn && sync.inDrive(id) {
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove from iPhone keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+            } else {
+                Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
+            }
         }
         .photosPicker(isPresented: $choosingOriginal, selection: $chosenOriginal, matching: .images, photoLibrary: .shared())
         .onChange(of: chosenOriginal) { _, item in
@@ -1630,6 +1775,31 @@ private struct FrameView: View {
                 }
             } catch { library.notice = error.localizedDescription }
         }
+    }
+
+    private func driveOnlyResult(_ frame: Frame) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text((stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
+            FrameImage(url: frame.folder(in: library.directory).appending(path: Library.thumbnailName), maxPixels: 900,
+                       fallback: frame.input == .video ? "video" : "film")
+                .frame(minHeight: 180, maxHeight: 420)
+                .frame(maxWidth: .infinity)
+                .background(.black)
+            if sync.state(id) == .downloading {
+                HStack { ProgressView(); Text("Downloading from Google Drive…") }
+            } else {
+                Label("This frame is in Google Drive. Download it to view the full scan, develop or export it.", systemImage: "icloud")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Button("Download to iPhone", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!sync.signedIn)
+                if !sync.signedIn { Text("Sign in to Google Drive from the Light Table menu first.").font(.caption).foregroundStyle(.secondary) }
+            }
+            Text(frame.capture.lens + " · " + frame.date.formatted()).font(.caption).foregroundStyle(.secondary)
+            Button("Delete everywhere", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                .disabled(!sync.signedIn || sync.state(id) == .downloading)
+        }
+        .task { if sync.signedIn { await sync.download(id) } }
     }
 
     private func archivedResult(_ frame: Frame, run: URL) -> some View {
@@ -1993,7 +2163,7 @@ enum PhotosExport {
         guard library.photosCheckProgress == nil else { return CheckSummary(error: "A Photos check is already running.") }
         library.photosCheckProgress = "Checking previous saves…"
         defer { library.photosCheckProgress = nil }
-        let frames = library.frames.filter { $0.finishedID != nil && !$0.savedToPhotos }
+        let frames = library.frames.filter { $0.finishedID != nil && !$0.savedToPhotos && !$0.driveOnly }
         let directory = library.directory
         var summary = CheckSummary(eligible: frames.count)
         guard !frames.isEmpty else {

@@ -38,7 +38,7 @@ import UniformTypeIdentifiers
 
     /// Saves finished developments that are not in Photos yet.
     static func saveDevelopments(_ frames: [Frame], library: Library) async {
-        let pending = frames.filter { $0.finishedID != nil && !$0.savedToPhotos && !$0.scanArchived }
+        let pending = frames.filter { $0.finishedID != nil && !$0.savedToPhotos && !$0.scanArchived && !$0.driveOnly }
         guard !pending.isEmpty else { return }
         var saved = 0, failed: [String] = []
         for (index, frame) in pending.enumerated() {
@@ -161,7 +161,7 @@ import UniformTypeIdentifiers
         for (index, id) in ids.enumerated() {
             library.photosCheckProgress = "Importing from Photos · \(index + 1) of \(ids.count)"
             if let frame = library.frames.first(where: { $0.originalAssetID == id }) {
-                if !frame.originalAvailable {
+                if !frame.originalAvailable && !frame.driveOnly {
                     do {
                         try await restoreOriginal(frame, fromAsset: id, library: library)
                         restored += 1
@@ -388,7 +388,7 @@ struct FreeSpaceView: View {
 
     private func refresh() {
         var next = Summary()
-        for frame in library.frames where library.active != frame.id && frame.state != .developing && frame.state != .queued {
+        for frame in library.frames where library.active != frame.id && frame.state != .developing && frame.state != .queued && !frame.driveOnly {
             if frame.finishedID != nil && !frame.scanArchived {
                 let bytes = library.developmentBytes(frame)
                 if frame.savedToPhotos {

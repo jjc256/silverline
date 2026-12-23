@@ -90,6 +90,52 @@ enum FrameBackup {
         return nil
     }
 
+    /// Digests of library files keyed by path, size and modification time, so a sync
+    /// pass hashes only files that changed since the previous pass.
+    final class DigestCache: @unchecked Sendable {
+        private struct Record: Codable { let bytes: Int64; let modified: Double; let sha256: String }
+        private let lock = NSLock()
+        private var records: [String: Record]
+        private var dirty = false
+        private let url: URL?
+
+        init(url: URL?) {
+            self.url = url
+            records = url.flatMap { try? JSONDecoder().decode([String: Record].self, from: Data(contentsOf: $0)) } ?? [:]
+        }
+
+        func digest(_ url: URL) throws -> (Int64, String) {
+            // URLs cache resource values; read the file system each time.
+            var file = url
+            file.removeAllCachedResourceValues()
+            let values = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let bytes = Int64(values.fileSize ?? -1), modified = values.contentModificationDate?.timeIntervalSince1970 ?? -1
+            let key = file.standardizedFileURL.path
+            lock.lock()
+            let known = records[key]
+            lock.unlock()
+            if let known, known.bytes == bytes, known.modified == modified { return (bytes, known.sha256) }
+            let (count, hash) = try FrameBackup.digestFile(file)
+            // Re-check: a file written while it was hashed is not remembered.
+            file.removeAllCachedResourceValues()
+            let after = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970
+            if count == bytes, after == modified {
+                lock.lock(); records[key] = Record(bytes: count, modified: modified, sha256: hash); dirty = true; lock.unlock()
+            }
+            return (count, hash)
+        }
+
+        func save() {
+            lock.lock(); defer { lock.unlock() }
+            guard dirty, let url else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (try? JSONEncoder().encode(records).write(to: url, options: .atomic)) != nil { dirty = false }
+        }
+    }
+
+    static let digests = DigestCache(url: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        .appending(path: "Silverline").appending(path: "FileDigests.json"))
+
     /// Working buffers a development leaves for the Microscope. Redeveloping recreates
     /// them exactly, and the app hides the Microscope when they are absent.
     static let regenerated: Set<String> = ["exposure.bin", "dye.bin"]
@@ -118,7 +164,7 @@ enum FrameBackup {
         }
         let entries = try sources.map { url, path -> Entry in
             guard safePath(path) else { throw FilmError.message("Invalid backup file path.") }
-            let (size, hash) = try digestFile(url)
+            let (size, hash) = try digests.digest(url)
             return Entry(path: path, bytes: size, sha256: hash)
         }.sorted { $0.path < $1.path }
         try validateFiles(manifest, paths: Set(entries.map(\.path)))

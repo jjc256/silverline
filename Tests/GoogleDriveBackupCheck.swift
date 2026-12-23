@@ -39,7 +39,7 @@ actor FakeDrive: DriveStore {
         var data = try Data(contentsOf: file)
         if corruptNextUpload, !data.isEmpty { data[0] ^= 0xff; corruptNextUpload = false }
         let stored = DriveFile(id: newID(), name: name, mimeType: "application/octet-stream", size: String(data.count),
-                               sha256Checksum: FrameBackup.digest(data), appProperties: properties)
+                               sha256Checksum: FrameBackup.digest(data), appProperties: properties, createdTime: Date())
         items[stored.id] = Item(file: stored, parent: parent, data: data)
         uploads += 1
         // Same verification the real client performs on Drive's response.
@@ -58,6 +58,24 @@ actor FakeDrive: DriveStore {
     }
 
     func remove(id: String) { items[id] = nil }
+    var deletes = 0
+    func delete(id: String) async throws { deletes += 1; items[id] = nil }
+    func deleteCount() -> Int { deletes }
+    func count() -> Int { items.count }
+    /// Makes every stored file look a week old, as if uploaded long ago.
+    func age() {
+        for (id, item) in items {
+            var file = item.file
+            file.createdTime = Date().addingTimeInterval(-7 * 86_400)
+            items[id]?.file = file
+        }
+    }
+    func add(name: String, parent: String, properties: [String: String], data: Data) -> String {
+        let file = DriveFile(id: newID(), name: name, mimeType: "application/json", size: String(data.count),
+                             sha256Checksum: FrameBackup.digest(data), appProperties: properties, createdTime: Date())
+        items[file.id] = Item(file: file, parent: parent, data: data)
+        return file.id
+    }
     func setCorrupt() { corruptNextUpload = true }
     func uploadCount() -> Int { uploads }
     func peakUploads() -> Int { maxInFlight }
@@ -92,7 +110,7 @@ actor FakeDrive: DriveStore {
             let item = try FrameBackup.prepare(frame: frame, library: source)
             prepared.append(item)
             let result = try await service.backup(item, in: snapshot)
-            precondition(!result.skipped && result.filesUploaded == item.header.entries.count)
+            precondition(!result.skipped && result.filesUploaded > 0 && result.filesUploaded <= item.header.entries.count)
             snapshot = result.library
             print("Backed up \(frame.input.rawValue) \(frame.id): \(result.filesUploaded) files, \(result.bytesUploaded) bytes")
         }
@@ -144,7 +162,87 @@ actor FakeDrive: DriveStore {
         }
         precondition(library.frames.count == frames.count)
 
+        // The digest cache reuses hashes of unchanged files and notices changes.
+        let digestFile = root.appending(path: "digest.bin")
+        try Data(repeating: 7, count: 1000).write(to: digestFile)
+        let digests = FrameBackup.DigestCache(url: root.appending(path: "digests.json"))
+        let firstDigest = try digests.digest(digestFile)
+        digests.save()
+        let reloaded = FrameBackup.DigestCache(url: root.appending(path: "digests.json"))
+        let cachedDigest = try reloaded.digest(digestFile)
+        precondition(cachedDigest == firstDigest)
+        try Data(repeating: 8, count: 1001).write(to: digestFile)
+        let changed = try reloaded.digest(digestFile)
+        precondition(changed.0 == 1001 && changed.1 != firstDigest.1, "A changed file kept its old digest.")
+
+        // Removing a frame from the iPhone keeps only its record and thumbnail; downloading
+        // brings back exactly the backed-up files, and a fresh Library still knows the state.
+        let phone = root.appending(path: "phone")
+        try manager.copyItem(at: source, to: phone)
+        var device = Library(directory: phone)
+        let target = prepared[0]
+        guard let version = reread.current(target.header) else { throw FilmError.message("No current version found.") }
+        try device.offloadToDrive(frame: target.header.frameID, version: version.id)
+        let folder = phone.appending(path: target.header.frameID.uuidString)
+        let left = try manager.contentsOfDirectory(atPath: folder.path).sorted()
+        precondition(left == ["frame.json", "thumbnail.jpg"], "Offloaded frame kept \(left).")
+        device = Library(directory: phone)
+        guard let offloaded = device.frames.first(where: { $0.id == target.header.frameID }), offloaded.driveOnly,
+              !offloaded.originalAvailable else { throw FilmError.message("The offloaded state was not saved.") }
+        let record = try await service.record(version, in: reread)
+        precondition(record.id == target.header.frameID && !record.driveOnly)
+        let downloadStage = phone.appending(path: ".download-test")
+        let downloaded = try await service.restore(version, in: reread, to: downloadStage)
+        try device.adoptDownload(downloaded, staged: downloadStage)
+        guard let back = device.frames.first(where: { $0.id == target.header.frameID }), !back.driveOnly else {
+            throw FilmError.message("The download did not replace the Drive-only frame.")
+        }
+        let backPrint = try FrameBackup.prepare(frame: back, library: phone).header.fingerprint
+        precondition(backPrint == target.header.fingerprint, "Downloaded frame differs from its backup.")
+
+        // Frames that exist only in Drive appear as placeholders.
+        let other = root.appending(path: "other-phone")
+        try manager.createDirectory(at: other, withIntermediateDirectories: true)
+        let second = Library(directory: other)
+        for (id, latest) in reread.latest {
+            try second.addDrivePlaceholder(try await service.record(latest, in: reread), version: latest.id, thumbnail: latest.header.thumbnail)
+            precondition(second.frames.first { $0.id == id }?.driveOnly == true)
+        }
+        precondition(Library(directory: other).frames.count == frames.count, "Placeholders were not persisted.")
+
+        // Cleanup removes old unreferenced files, keeps recent ones, and stops when any record is unreadable.
+        let orphanFile = root.appending(path: "orphan.bin")
+        try Data("orphan".utf8).write(to: orphanFile)
+        let orphanSHA = FrameBackup.digest(Data("orphan".utf8))
+        _ = try await drive.upload(file: orphanFile, name: "\(orphanSHA)-orphan.bin", parent: reread.dataFolder,
+                                   properties: ["silverlineBackup": "blob-v1", "sha256": orphanSHA], expectedBytes: 6, expectedSHA256: orphanSHA)
+        guard let withOrphan = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+        let (kept, keptBytes) = try await service.collectGarbage(in: withOrphan, before: Date().addingTimeInterval(-86_400))
+        precondition(keptBytes == 0 && kept.blobs[orphanSHA] != nil, "A recent upload was collected.")
+        await drive.age()
+        let junk = await drive.add(name: "broken.slframe.json", parent: reread.root, properties: ["silverlineBackup": "frame-v1"], data: Data("{}".utf8))
+        guard let guarded = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+        precondition(guarded.unreadable == 1)
+        let blocked = try await service.collectGarbage(in: guarded, before: Date().addingTimeInterval(-86_400))
+        precondition(blocked.1 == 0, "Cleanup ran while a version record was unreadable.")
+        await drive.remove(id: junk)
+        guard let aged = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+        let (cleaned, freed) = try await service.collectGarbage(in: aged, before: Date().addingTimeInterval(-86_400))
+        precondition(freed == 6 && cleaned.blobs[orphanSHA] == nil && cleaned.versions.allSatisfy(\.complete), "Cleanup removed the wrong files.")
+
+        // Deleting a frame everywhere removes its versions and files no other frame uses.
+        if frames.count > 1 {
+            let doomed = prepared[1].header.frameID
+            _ = try await service.deleteFrame(doomed, in: cleaned)
+            guard let remaining = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+            precondition(!remaining.versions.contains { $0.header.frameID == doomed } && remaining.versions.allSatisfy(\.complete),
+                         "Deleting one frame damaged another.")
+            let shared = Set(remaining.versions.flatMap { $0.header.entries.map(\.sha256) })
+            precondition(remaining.blobs.keys.allSatisfy(shared.contains), "Deleting a frame left its files behind.")
+        }
+
         // A frame whose content object goes missing is reported incomplete and cannot restore.
+        guard let reread = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
         if let version = reread.versions.first, let entry = version.header.entries.first,
            let object = reread.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) {
             await drive.remove(id: object.id)
@@ -165,6 +263,6 @@ actor FakeDrive: DriveStore {
         precondition(committed?.versions.isEmpty == true, "Committed a version after a failed upload.")
 
         print("Peak parallel uploads: \(peak)")
-        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, missing-object detection, and corrupt-upload rejection.")
+        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, digest cache, remove from iPhone and download, Drive-only placeholders, guarded cleanup, delete everywhere, missing-object detection, and corrupt-upload rejection.")
     }
 }

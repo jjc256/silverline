@@ -1,13 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyLists-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>GIDClientID</key><string>$(GOOGLE_DRIVE_CLIENT_ID)</string>
-    <key>CFBundleURLTypes</key>
-    <array><dict><key>CFBundleURLSchemes</key><array><string>$(GOOGLE_DRIVE_REVERSED_CLIENT_ID)</string></array></dict></array>
-	<!-- SideStore keeps an app in My Apps only while its installed copy declares this type.
-	     SideStore adds it when it installs an app; declaring it here keeps direct Xcode and
-	     devicectl installs (signed with the same certificate) managed and refreshed by SideStore. -->
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>local.silverline.drive-sync</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>$(GOOGLE_DRIVE_REVERSED_CLIENT_ID)</string>
+			</array>
+		</dict>
+	</array>
+	<key>GIDClientID</key>
+	<string>$(GOOGLE_DRIVE_CLIENT_ID)</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>
@@ -22,12 +35,23 @@
 			<key>UTTypeTagSpecification</key>
 			<dict/>
 		</dict>
-        <dict>
-            <key>UTTypeIdentifier</key><string>app.silverline.frame-backup</string>
-            <key>UTTypeDescription</key><string>Silverline Frame Backup</string>
-            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
-            <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>slframe</string></array></dict>
-        </dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Silverline Frame Backup</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.silverline.frame-backup</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>slframe</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>
