@@ -1300,7 +1300,7 @@ private struct LightTable: View {
                     .foregroundStyle(amber)
             }
             if !frame.originalAvailable {
-                Label("Original in Photos", systemImage: "icloud")
+                Label(frame.originalMissing == true ? "Original unavailable" : "Original in Photos", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
             }
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
@@ -1562,6 +1562,7 @@ private struct FrameView: View {
         .fullScreenCover(isPresented: $showingZoom) {
             if let zoomImage {
                 PhotoViewer(url: zoomImage, inspect: zoomImage.lastPathComponent == "scan.heic" &&
+                            FileManager.default.isReadableFile(atPath: zoomImage.deletingLastPathComponent().appending(path: "exposure.bin").path) &&
                             library.frames.first(where: { $0.id == id })?.displayedStock.isNeutral == false ? { point in
                     inspect = point
                     showingZoom = false
@@ -1597,7 +1598,10 @@ private struct FrameView: View {
     }
 
     @ViewBuilder private func originalStorage(_ frame: Frame) -> some View {
-        if !frame.originalAvailable {
+        if frame.originalMissing == true {
+            Button("Choose recovered original", systemImage: "arrow.down.circle") { choosingOriginal = true }
+                .disabled(library.photosCheckProgress != nil)
+        } else if !frame.originalAvailable {
             Button("Restore original from Photos", systemImage: "arrow.down.circle") { restoreOriginal(frame) }
                 .disabled(library.photosCheckProgress != nil)
         } else if frame.originalSavedToPhotos {
@@ -1720,12 +1724,19 @@ private struct FrameView: View {
     private func result(_ frame: Frame, run: URL) -> some View {
         let report = try? JSONDecoder().decode(Report.self, from: Data(contentsOf: run.appending(path: "report.json")))
         let neutral = frame.displayedStock.isNeutral
-        let currentView = neutral && view == "Negative" ? "Positive" : view
+        let files = FileManager.default
+        let hasNegative = !neutral && files.isReadableFile(atPath: run.appending(path: "negative.jpg").path)
+        let hasLinear = files.isReadableFile(atPath: run.appending(path: "linear.jpg").path)
+        let hasMicroscope = !neutral && files.isReadableFile(atPath: run.appending(path: "exposure.bin").path)
+        let views = ["Positive"] + (hasNegative ? ["Negative"] : []) + (hasLinear ? ["Linear", "Compare"] : [])
+        let currentView = views.contains(view) ? view : "Positive"
         return VStack(alignment: .leading, spacing: 10) {
-            Picker("Frame view", selection: Binding(get: { currentView }, set: { view = $0 })) {
-                ForEach(neutral ? ["Positive", "Linear", "Compare"] : ["Positive", "Negative", "Linear", "Compare"], id: \.self) { Text($0) }
+            if views.count > 1 {
+                Picker("Frame view", selection: Binding(get: { currentView }, set: { view = $0 })) {
+                    ForEach(views, id: \.self) { Text($0) }
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
             if currentView == "Compare" {
                 HStack(alignment: .top) {
                     VStack {
@@ -1760,7 +1771,7 @@ private struct FrameView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { openPhoto(run.appending(path: name)) }
                     .onLongPressGesture {
-                        if currentView == "Positive" && !neutral {
+                        if currentView == "Positive" && hasMicroscope {
                             inspect = CGPoint(x: 0.5, y: 0.5)
                             microscope = true
                         }
@@ -1776,7 +1787,7 @@ private struct FrameView: View {
             .buttonStyle(.bordered)
             .disabled(savingPhoto || frame.savedToPhotos)
             HStack {
-                if !neutral {
+                if hasMicroscope {
                     Button {
                         inspect = CGPoint(x: 0.5, y: 0.5)
                         microscope = true
@@ -1787,10 +1798,16 @@ private struct FrameView: View {
                 Spacer()
                 Menu("Export", systemImage: "square.and.arrow.up") {
                     ShareLink("HEIC scan", item: run.appending(path: "scan.heic"))
-                    ShareLink("JPEG scan", item: run.appending(path: "scan.jpg"))
-                    ShareLink("TIFF scan", item: run.appending(path: "scan.tiff"))
-                    if !neutral { ShareLink("Negative", item: run.appending(path: "negative.jpg")) }
-                    ShareLink("Recipe", item: run.appending(path: "recipe.json"))
+                    if files.isReadableFile(atPath: run.appending(path: "scan.jpg").path) {
+                        ShareLink("JPEG scan", item: run.appending(path: "scan.jpg"))
+                    }
+                    if files.isReadableFile(atPath: run.appending(path: "scan.tiff").path) {
+                        ShareLink("TIFF scan", item: run.appending(path: "scan.tiff"))
+                    }
+                    if hasNegative { ShareLink("Negative", item: run.appending(path: "negative.jpg")) }
+                    if files.isReadableFile(atPath: run.appending(path: "recipe.json").path) {
+                        ShareLink("Recipe", item: run.appending(path: "recipe.json"))
+                    }
                 }
             }
             .font(.subheadline)
@@ -1851,7 +1868,7 @@ private struct FrameView: View {
             }
             Button("Cancel development") { library.cancelActive() }.buttonStyle(.bordered)
         } else if !frame.originalAvailable {
-            Text("The original is stored in Photos. Restore it to develop this frame again.")
+            Text(frame.originalMissing == true ? "The saved scan was recovered from Photos. The original RAW is unavailable." : "The original is stored in Photos. Restore it to develop this frame again.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         } else if frame.state != .queued {

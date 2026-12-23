@@ -74,6 +74,19 @@ import Foundation
         reopened.enqueue([frame.id])
         precondition(reopened.frames[0].state == .queued && reopened.notice == nil)
 
+        // A recovered scan with a lost original must never develop from absent data.
+        let missing = try reopened.capture(data: heic, preview: nil, input: .heic, info: CaptureInfo(), stock: stock)
+        let missingManifest = missing.folder(in: directory).appending(path: "frame.json")
+        var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: missingManifest)) as! [String: Any]
+        manifest["originalMissing"] = true
+        try JSONSerialization.data(withJSONObject: manifest).write(to: missingManifest, options: .atomic)
+        try files.removeItem(at: missing.original(in: directory))
+        reopened = Library(directory: directory)
+        precondition(reopened.frames.first(where: { $0.id == missing.id })?.originalAvailable == false)
+        reopened.enqueue([missing.id])
+        precondition(reopened.frames.first(where: { $0.id == missing.id })?.state == .captured)
+        try reopened.restoreOriginal(frame: missing.id, from: fetched, assetID: nil)
+        precondition(reopened.frames.first(where: { $0.id == missing.id })?.originalAvailable == true)
         // Brackets, composites and video can't be archived as single files.
         precondition(![Input.hdr, .multiple, .video, .chart].contains { input in
             Frame(id: UUID(), date: Date(), stock: stock, seed: 1, input: input, capture: CaptureInfo()).originalCanBeArchived

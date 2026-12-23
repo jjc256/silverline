@@ -30,12 +30,14 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var originalAssetID: String?
     /// The original was removed from the library and lives only in Photos.
     private(set) var originalArchived: Bool?
+    /// The original was lost, but the frame metadata or developed scan was recovered.
+    private(set) var originalMissing: Bool?
     /// A development whose full-size files were removed after saving it to Photos.
     private(set) var archivedRunID: UUID?
 
     var displayedStock: Stock { finishedStock ?? stock }
     var savedToPhotos: Bool { finishedID != nil && savedRunID == finishedID }
-    var originalAvailable: Bool { originalArchived != true }
+    var originalAvailable: Bool { originalArchived != true && originalMissing != true }
     var originalSavedToPhotos: Bool { originalAssetID != nil }
     /// The latest scan is kept only as a thumbnail; the full scan is in Photos.
     var scanArchived: Bool { finishedID != nil && archivedRunID == finishedID }
@@ -49,7 +51,10 @@ struct Frame: Codable, Identifiable, Sendable {
     }
 
     mutating func recordOriginalSave(_ assetID: String) { originalAssetID = assetID }
-    mutating func markOriginalArchived(_ archived: Bool) { originalArchived = archived ? true : nil }
+    mutating func markOriginalArchived(_ archived: Bool) {
+        originalArchived = archived ? true : nil
+        if !archived { originalMissing = nil }
+    }
     mutating func markDevelopmentArchived(_ run: UUID) { archivedRunID = run }
 
     mutating func preservePhotosSave(from current: Frame) {
@@ -235,7 +240,7 @@ struct Frame: Codable, Identifiable, Sendable {
         for id in ids {
             guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing else { continue }
             guard frame.originalAvailable else {
-                notice = "Restore the original from Photos before developing this frame again."
+                notice = frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Restore the original from Photos before developing this frame again."
                 continue
             }
             if restart || settings != nil || stock != nil || frame.state == .developed {
@@ -319,7 +324,11 @@ struct Frame: Codable, Identifiable, Sendable {
         let staged = frame.folder(in: directory).appending(path: ".restoring-\(destination.lastPathComponent)")
         try? files.removeItem(at: staged)
         try files.copyItem(at: file, to: staged)
-        _ = try files.replaceItemAt(destination, withItemAt: staged)
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staged)
+        } else {
+            try files.moveItem(at: staged, to: destination)
+        }
         frame.markOriginalArchived(false)
         if let assetID { frame.recordOriginalSave(assetID) }
         try save(frame)
