@@ -98,6 +98,7 @@ enum FrameBackup {
         private var records: [String: Record]
         private var dirty = false
         private let url: URL?
+        private static let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
 
         init(url: URL?) {
             self.url = url
@@ -110,9 +111,11 @@ enum FrameBackup {
             file.removeAllCachedResourceValues()
             let values = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let bytes = Int64(values.fileSize ?? -1), modified = values.contentModificationDate?.timeIntervalSince1970 ?? -1
-            let key = file.standardizedFileURL.path
+            // Relative to the app's home: iOS can move the container between installs.
+            let key = file.standardizedFileURL.path.replacingOccurrences(of: Self.home, with: "~")
             lock.lock()
-            let known = records[key]
+            // Entries written before keys were relative use the absolute path.
+            let known = records[key] ?? records[file.standardizedFileURL.path]
             lock.unlock()
             if let known, known.bytes == bytes, known.modified == modified { return (bytes, known.sha256) }
             let (count, hash) = try FrameBackup.digestFile(file)

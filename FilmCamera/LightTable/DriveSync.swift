@@ -90,10 +90,20 @@ enum FrameSync: Equatable, Sendable {
 
     private enum Keys {
         static let automatic = "driveAutomaticBackup", cellular = "driveUseCellular"
-        static let deleted = "driveDeletedFrames", collected = "driveLastCleanup"
+        static let deleted = "driveDeletedFrames"
+        static let confirmed = "driveConfirmedFrames"
         static let optimize = "driveOptimizeStorage", keep = "driveKeepOnIPhone", opened = "frameLastOpened"
     }
     private var again = false
+    /// The next pass rereads the Drive listing instead of reusing the one in memory.
+    private var refresh = true
+    private var lastRefresh: Date?
+    /// Each frame's record as of its last confirmed backup, and that version's id. A frame
+    /// whose record is unchanged keeps the same files, so a pass skips reading them.
+    private var confirmed: [String: Confirmed]
+    private struct Confirmed: Codable { let record: String; let version: String }
+    private(set) var cleaning: (done: Int, total: Int)?
+    private(set) var checking: (done: Int, total: Int)?
     /// A manual backup in progress, and whether it may use cellular data.
     private var manualCellular: Bool?
     private var debounce: Task<Void, Never>?
@@ -111,6 +121,7 @@ enum FrameSync: Equatable, Sendable {
         optimize = defaults.bool(forKey: Keys.optimize)
         keep = Set((defaults.stringArray(forKey: Keys.keep) ?? []).compactMap(UUID.init))
         lastOpened = (defaults.dictionary(forKey: Keys.opened) as? [String: Date]) ?? [:]
+        confirmed = (defaults.data(forKey: Keys.confirmed).flatMap { try? JSONDecoder().decode([String: Confirmed].self, from: $0) }) ?? [:]
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied, expensive = path.isExpensive
             Task { @MainActor in
@@ -160,19 +171,19 @@ enum FrameSync: Equatable, Sendable {
         connecting = true
         do { if let user = try await DriveSignIn.restore() { adopt(user) } } catch { message = error.localizedDescription }
         connecting = false
-        kick(after: .zero)
+        kick(after: .zero, refresh: true)
     }
 
     func signIn() async {
         connecting = true
         do { adopt(try await DriveSignIn.signIn()) } catch { message = error.localizedDescription }
         connecting = false
-        kick(after: .zero)
+        kick(after: .zero, refresh: true)
     }
 
     func signOut() {
         GIDSignIn.sharedInstance.signOut()
-        account = nil; accountName = nil; cloud = nil; states = [:]; service = nil
+        account = nil; accountName = nil; cloud = nil; states = [:]; service = nil; refresh = true
         message = "Signed out. Backups remain in Google Drive."
     }
 
@@ -197,8 +208,9 @@ enum FrameSync: Equatable, Sendable {
     // MARK: Sync
 
     /// Schedules a pass. Library changes arrive in bursts, so wait briefly first.
-    func kick(after delay: Duration = .seconds(2)) {
+    func kick(after delay: Duration = .seconds(2), refresh: Bool = false) {
         guard account != nil else { return }
+        if refresh { self.refresh = true }
         debounce?.cancel()
         debounce = Task { [weak self] in
             try? await Task.sleep(for: delay)
@@ -211,6 +223,7 @@ enum FrameSync: Equatable, Sendable {
     /// Backs up every changed frame now, even when automatic backup is off.
     func backUpNow(cellular: Bool) {
         manualCellular = cellular || useCellular
+        refresh = true
         debounce?.cancel()
         if running { again = true } else { Task { await run() } }
     }
@@ -225,27 +238,76 @@ enum FrameSync: Equatable, Sendable {
         } while again && account != nil
     }
 
+    /// Returning to the app rereads Drive at most this often, to pick up other devices.
+    static let refreshInterval: TimeInterval = 300
+
+    func becameActive() {
+        let stale = lastRefresh.map { Date().timeIntervalSince($0) > Self.refreshInterval } ?? true
+        kick(after: .zero, refresh: stale)
+    }
+
+    /// The fingerprint of a frame record; any change to the frame's files goes through it.
+    nonisolated static func record(_ frame: Frame) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(frame)).map(FrameBackup.digest) ?? UUID().uuidString
+    }
+
+    private func confirm(_ id: UUID, record: String, version: String) {
+        confirmed[id.uuidString] = Confirmed(record: record, version: version)
+    }
+
+    private func saveConfirmed() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(confirmed), forKey: Keys.confirmed)
+    }
+
+    /// One sync pass. File reads, hashing and network work scale with the frames that
+    /// changed, not the library: an unchanged frame whose confirmed version is still in
+    /// Drive is settled from memory. The Drive listing is reread only at launch, sign-in,
+    /// Back up now, and when returning to the app after a while.
     private func pass() async {
         guard let backup = backup() else { return }
         do {
-            reading = (0, 0)
-            let loaded = try await backup.library(create: true) { done, total in
-                await MainActor.run { self.reading = (done, total) }
-            }
-            reading = nil
-            guard var snapshot = loaded else { return }
-            cloud = snapshot
-            await addPlaceholders(snapshot, backup: backup)
+            var snapshot: DriveLibrary
+            let refreshed = refresh || cloud == nil
+            if refreshed {
+                refresh = false
+                reading = (0, 0)
+                let loaded = try await backup.library(create: true) { done, total in
+                    await MainActor.run { self.reading = (done, total) }
+                }
+                reading = nil
+                guard let loaded else { return }
+                snapshot = loaded
+                lastRefresh = Date()
+                cloud = snapshot
+                await addPlaceholders(snapshot, backup: backup)
+            } else if let cloud {
+                snapshot = cloud
+            } else { return }
+            var changedDrive = refreshed
+            let present = Set(snapshot.versions.lazy.filter(\.complete).map(\.id))
             let directory = library.directory
             var messages: [String] = []
+            var work: [(Frame, String)] = []
             for frame in library.frames {
-                guard account != nil else { return }
                 if frame.driveOnly { states[frame.id] = .driveOnly; continue }
                 if deleted.contains(frame.id) { states[frame.id] = nil; continue }
                 if frame.state == .developing || frame.state == .queued || library.active == frame.id {
                     states[frame.id] = .pending
                     continue
                 }
+                let record = Self.record(frame)
+                if let known = confirmed[frame.id.uuidString], known.record == record, present.contains(known.version) {
+                    states[frame.id] = .synced
+                    continue
+                }
+                work.append((frame, record))
+                if states[frame.id] != .uploading { states[frame.id] = .pending }
+            }
+            for (index, (frame, record)) in work.enumerated() {
+                guard account != nil else { return }
+                checking = (index, work.count)
                 let prepared: FrameBackup.Prepared
                 do {
                     prepared = try await Task.detached(priority: .utility) { try FrameBackup.prepare(frame: frame, library: directory) }.value
@@ -253,18 +315,25 @@ enum FrameSync: Equatable, Sendable {
                     states[frame.id] = .failed(error.localizedDescription)
                     continue
                 }
-                if snapshot.current(prepared.header) != nil { states[frame.id] = .synced; continue }
+                if let version = snapshot.current(prepared.header) {
+                    states[frame.id] = .synced
+                    confirm(frame.id, record: record, version: version.id)
+                    continue
+                }
                 states[frame.id] = .pending
                 guard uploadsAllowed else { continue }
-                // The frame may have been removed or offloaded while files were hashed.
-                guard let latest = library.frames.first(where: { $0.id == frame.id }), !latest.driveOnly else { continue }
+                // The frame may have been removed, offloaded or changed while files were hashed.
+                guard let latest = library.frames.first(where: { $0.id == frame.id }), !latest.driveOnly,
+                      Self.record(latest) == record else { continue }
                 current = frame.id
                 states[frame.id] = .uploading
                 do {
                     let result = try await backup.backup(prepared, in: snapshot)
                     snapshot = result.library
                     cloud = snapshot
+                    changedDrive = true
                     states[frame.id] = .synced
+                    if let version = snapshot.current(prepared.header) { confirm(frame.id, record: record, version: version.id) }
                 } catch is CancellationError {
                     states[frame.id] = .pending
                     break
@@ -276,17 +345,26 @@ enum FrameSync: Equatable, Sendable {
                 }
                 current = nil
             }
-            for id in states.keys where !library.frames.contains(where: { $0.id == id }) { states[id] = nil }
+            checking = nil
+            let ids = Set(library.frames.map(\.id))
+            for id in states.keys where !ids.contains(id) { states[id] = nil }
+            for key in confirmed.keys where UUID(uuidString: key).map({ !ids.contains($0) }) ?? true { confirmed[key] = nil }
+            saveConfirmed()
             FrameBackup.digests.save()
             await optimizeStorage(snapshot)
-            var pruned = 0
-            if online, let (kept, count) = try? await backup.prune(snapshot) { snapshot = kept; pruned = count }
-            if messages.isEmpty, uploadsAllowed, remaining == 0 { snapshot = await cleanUp(snapshot, backup: backup, now: pruned > 0) }
+            // Replaced versions and their files only appear after uploads or a fresh listing.
+            if changedDrive && online {
+                if let (kept, _) = try? await backup.prune(snapshot) { snapshot = kept }
+                snapshot = await cleanUp(snapshot, backup: backup)
+            }
             cloud = snapshot
             lastSynced = Date()
             message = messages.last.map { "\(failures) frames could not be backed up and will retry. \($0)" }
         } catch {
             reading = nil
+            checking = nil
+            cleaning = nil
+            refresh = true
             message = error.localizedDescription
         }
     }
@@ -306,14 +384,14 @@ enum FrameSync: Equatable, Sendable {
         }
     }
 
-    /// Daily, and right after older versions are replaced, delete stored files no backup
-    /// refers to any more and that were uploaded more than a day ago.
-    private func cleanUp(_ snapshot: DriveLibrary, backup: DriveFrameBackup, now: Bool) async -> DriveLibrary {
-        let defaults = UserDefaults.standard
-        if !now, let last = defaults.object(forKey: Keys.collected) as? Date, Date().timeIntervalSince(last) < 86_400 { return snapshot }
-        guard let (cleaned, _) = try? await backup.collectGarbage(in: snapshot, before: Date().addingTimeInterval(-86_400)) else { return snapshot }
-        defaults.set(Date(), forKey: Keys.collected)
-        return cleaned
+    /// Deletes stored files no backup version refers to any more.
+    /// Runs after this pass's uploads have finished, so every file a backup is using is
+    /// already recorded in a version and nothing in use can be collected.
+    private func cleanUp(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async -> DriveLibrary {
+        defer { cleaning = nil }
+        return (try? await backup.collectGarbage(in: snapshot) { done, total in
+            await MainActor.run { self.cleaning = (done, total) }
+        })?.0 ?? snapshot
     }
 
     // MARK: Storage
@@ -370,8 +448,7 @@ enum FrameSync: Equatable, Sendable {
     func removeDownloads(_ ids: [UUID]) async {
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
         do {
-            guard let snapshot = try await backup.library(create: false) else { throw FilmError.message("Nothing is backed up to Google Drive yet.") }
-            cloud = snapshot
+            guard let snapshot = try await currentLibrary(backup) else { throw FilmError.message("Nothing is backed up to Google Drive yet.") }
             var skipped = 0
             for id in ids {
                 guard current != id, let frame = library.frames.first(where: { $0.id == id }), !frame.driveOnly else { continue }
@@ -420,13 +497,22 @@ enum FrameSync: Equatable, Sendable {
             guard current != id else { library.notice = "Wait for this frame to finish uploading, then delete it."; continue }
             remember(deleted: id)
             do {
-                if let snapshot = try await backup.library(create: false) {
+                if let snapshot = try await currentLibrary(backup) {
                     cloud = try await backup.deleteFrame(id, in: snapshot)
                 }
                 if library.frames.contains(where: { $0.id == id }) { try library.delete(id) }
                 states[id] = nil
             } catch { library.notice = error.localizedDescription }
         }
+    }
+
+    /// The Drive listing in memory, read once if there is none yet.
+    private func currentLibrary(_ backup: DriveFrameBackup) async throws -> DriveLibrary? {
+        if let cloud { return cloud }
+        let loaded = try await backup.library(create: false)
+        cloud = loaded
+        lastRefresh = Date()
+        return loaded
     }
 
     private func remember(deleted id: UUID) {

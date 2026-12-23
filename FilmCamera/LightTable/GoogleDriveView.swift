@@ -97,6 +97,8 @@ struct DriveSyncSummary: View {
         if sync.waitingForWiFi { return "Waiting for Wi-Fi · \(sync.remaining) to back up" }
         if !sync.automatic, sync.remaining > 0 { return "Automatic backup off · \(sync.remaining) not backed up" }
         if sync.failures > 0 { return sync.message ?? "\(sync.failures) frames could not be backed up" }
+        if let cleaning = sync.cleaning { return "Removing old backup files · \(cleaning.done) of \(cleaning.total)" }
+        if let checking = sync.checking { return "Checking \(checking.total) changed frames · \(checking.done) of \(checking.total)" }
         if sync.running { return "Checking frames…" }
         if sync.remaining > 0 { return "\(sync.remaining) waiting to back up" }
         return "All \(sync.backedUp) frames backed up to Google Drive"

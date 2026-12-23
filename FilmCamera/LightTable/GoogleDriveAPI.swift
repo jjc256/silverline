@@ -420,12 +420,32 @@ actor DriveFrameBackup {
             guard let newest = latest[version.header.frameID], newest.id != version.id else { return false }
             return version.manifest.backedUpAt <= newest.manifest.backedUpAt
         }
-        for version in stale {
-            try await store.delete(id: version.id)
-            remove(version.id)
-            library.versions.removeAll { $0.id == version.id }
-        }
+        try await deleteAll(stale.map(\.id))
+        for version in stale { remove(version.id) }
+        let gone = Set(stale.map(\.id))
+        library.versions.removeAll { gone.contains($0.id) }
         return (library, stale.count)
+    }
+
+    static let parallelDeletes = 8
+
+    /// Deletes Drive files several at a time; a file already gone counts as deleted.
+    private func deleteAll(_ ids: [String], progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws {
+        guard !ids.isEmpty else { return }
+        let store = self.store
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var pending = ids[...], done = 0
+            func launch() {
+                guard let id = pending.popFirst() else { return }
+                group.addTask { try await store.delete(id: id) }
+            }
+            for _ in 0..<Self.parallelDeletes { launch() }
+            while try await group.next() != nil {
+                done += 1
+                await progress?(done, ids.count)
+                launch()
+            }
+        }
     }
 
     /// Deletes every version of a frame and the stored files no other version uses.
@@ -447,25 +467,24 @@ actor DriveFrameBackup {
         return library
     }
 
-    /// Deletes stored files no version refers to, such as Microscope buffers from older
-    /// backups or uploads abandoned mid-frame. Recent files are kept in case another
-    /// device is still committing the version that uses them.
-    func collectGarbage(in current: DriveLibrary, before cutoff: Date) async throws -> (DriveLibrary, Int64) {
+    /// Deletes stored files no version refers to, such as files of replaced versions or
+    /// uploads abandoned mid-frame. With a cutoff, only files created before it are deleted.
+    func collectGarbage(in current: DriveLibrary, before cutoff: Date? = nil,
+                        progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> (DriveLibrary, Int64) {
         var library = current
         guard library.unreadable == 0 else { return (library, 0) }
         let used = Set(library.versions.flatMap { $0.header.entries.map(\.sha256) })
-        var freed: Int64 = 0
+        var doomed: [DriveFile] = []
         for (sha, objects) in library.blobs where !used.contains(sha) {
             var remaining: [DriveFile] = []
             for object in objects {
-                if let created = object.createdTime, created < cutoff {
-                    try await store.delete(id: object.id)
-                    freed += object.size.flatMap(Int64.init) ?? 0
-                } else { remaining.append(object) }
+                if cutoff == nil || object.createdTime.map({ $0 < cutoff! }) == true { doomed.append(object) }
+                else { remaining.append(object) }
             }
             library.blobs[sha] = remaining.isEmpty ? nil : remaining
         }
-        return (library, freed)
+        try await deleteAll(doomed.map(\.id), progress: progress)
+        return (library, doomed.reduce(0) { $0 + ($1.size.flatMap(Int64.init) ?? 0) })
     }
 
     private func remove(_ versionID: String) {

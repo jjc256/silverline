@@ -54,7 +54,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
             .task { await sync.restoreSignIn() }
             .onChange(of: DriveSync.signature(library.frames)) { _, _ in sync.kick() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { sync.kick(after: .zero) }
+                if phase == .active { sync.becameActive() }
                 if phase == .background { sync.enteredBackground() }
             }
         }

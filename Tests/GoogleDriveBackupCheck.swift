@@ -229,6 +229,16 @@ actor FakeDrive: DriveStore {
         guard let aged = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
         let (cleaned, freed) = try await service.collectGarbage(in: aged, before: Date().addingTimeInterval(-86_400))
         precondition(freed == 6 && cleaned.blobs[orphanSHA] == nil && cleaned.versions.allSatisfy(\.complete), "Cleanup removed the wrong files.")
+        // Without a cutoff, as the app runs it after a pass, a fresh orphan goes right away.
+        let freshOrphan = root.appending(path: "fresh-orphan.bin")
+        try Data("fresh".utf8).write(to: freshOrphan)
+        let freshSHA = FrameBackup.digest(Data("fresh".utf8))
+        _ = try await drive.upload(file: freshOrphan, name: "\(freshSHA)-fresh.bin", parent: reread.dataFolder,
+                                   properties: ["silverlineBackup": "blob-v1", "sha256": freshSHA], expectedBytes: 5, expectedSHA256: freshSHA)
+        guard let withFresh = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+        let (immediate, immediateBytes) = try await service.collectGarbage(in: withFresh)
+        precondition(immediateBytes == 5 && immediate.blobs[freshSHA] == nil && immediate.versions.allSatisfy(\.complete),
+                     "Immediate cleanup removed the wrong files.")
 
         // A redeveloped frame keeps only its current version; the old version's own files
         // are collected once old enough, and other frames are untouched.
