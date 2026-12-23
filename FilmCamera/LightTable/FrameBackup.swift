@@ -90,6 +90,10 @@ enum FrameBackup {
         return nil
     }
 
+    /// Working buffers a development leaves for the Microscope. Redeveloping recreates
+    /// them exactly, and the app hides the Microscope when they are absent.
+    static let regenerated: Set<String> = ["exposure.bin", "dye.bin"]
+
     static func prepare(frame: Frame, library: URL) throws -> Prepared {
         let folder = frame.folder(in: library)
         let manifest = try JSONDecoder().decode(Frame.self, from: Data(contentsOf: folder.appending(path: "frame.json")))
@@ -105,7 +109,7 @@ enum FrameBackup {
             if values.isRegularFile == true { sources.append((url, url.lastPathComponent)) }
             else if values.isDirectory == true, keep.contains(url.lastPathComponent) {
                 let children = try manager.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-                for child in children {
+                for child in children where !regenerated.contains(child.lastPathComponent) {
                     let properties = try child.resourceValues(forKeys: keys)
                     guard properties.isRegularFile == true, properties.isSymbolicLink != true else { throw FilmError.message("Unexpected development file in backup.") }
                     sources.append((child, url.lastPathComponent + "/" + child.lastPathComponent))

@@ -58,6 +58,7 @@ actor GoogleDriveAPI: DriveStore {
     private let uploadURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files")!
     private let fields = "id,name,mimeType,size,sha256Checksum,appProperties"
     private let chunkBytes = 8 * 1024 * 1024
+    private let singleRequestBytes = 5 * 1024 * 1024
 
     init(token: @escaping @Sendable () async throws -> String, session: URLSession = .shared) {
         self.token = token
@@ -125,7 +126,31 @@ actor GoogleDriveAPI: DriveStore {
         return try JSONDecoder().decode(DriveFile.self, from: data)
     }
 
+    private func verified(_ data: Data, expectedBytes: Int64, expectedSHA256: String) throws -> DriveFile {
+        let uploaded = try JSONDecoder().decode(DriveFile.self, from: data)
+        guard uploaded.size.flatMap(Int64.init) == expectedBytes, uploaded.sha256Checksum?.lowercased() == expectedSHA256 else {
+            throw FilmError.message("Drive's checksum did not match the original file. The frame was not committed.")
+        }
+        return uploaded
+    }
+
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile {
+        // Small files go up in one request instead of opening a resumable session first.
+        if expectedBytes <= Int64(singleRequestBytes) {
+            let content = try Data(contentsOf: file)
+            guard content.count == Int(expectedBytes) else { throw FilmError.message("A file changed during backup. Retry it.") }
+            let boundary = "silverline-\(UUID().uuidString)"
+            var body = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+            body += try JSONEncoder().encode(Metadata(name: name, mimeType: "application/octet-stream", parents: [parent], appProperties: properties))
+            body += Data("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
+            body += content
+            body += Data("\r\n--\(boundary)--\r\n".utf8)
+            var req = try await request(url(uploadURL, query: ["uploadType": "multipart", "fields": fields]), method: "POST")
+            req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            let (data, response) = try await session.upload(for: req, from: body)
+            _ = try checked(response, data: data)
+            return try verified(data, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256)
+        }
         var opening = try await request(url(uploadURL, query: ["uploadType": "resumable", "fields": fields]), method: "POST")
         opening.setValue("application/json", forHTTPHeaderField: "Content-Type")
         opening.setValue("application/octet-stream", forHTTPHeaderField: "X-Upload-Content-Type")
@@ -152,11 +177,7 @@ actor GoogleDriveAPI: DriveStore {
             let (data, response) = try await session.upload(for: req, from: chunk)
             let received = try checked(response, data: data, allowed: [200, 201, 308])
             if received.statusCode != 308 {
-                let uploaded = try JSONDecoder().decode(DriveFile.self, from: data)
-                guard uploaded.size.flatMap(Int64.init) == expectedBytes, uploaded.sha256Checksum?.lowercased() == expectedSHA256 else {
-                    throw FilmError.message("Drive's checksum did not match the original file. The frame was not committed.")
-                }
-                return uploaded
+                return try verified(data, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256)
             }
             let range = received.value(forHTTPHeaderField: "Range")
             let last = range?.split(separator: "-").last.flatMap { Int64($0) } ?? -1
@@ -178,8 +199,39 @@ actor GoogleDriveAPI: DriveStore {
 
 actor DriveFrameBackup {
     private let store: any DriveStore
-    init(store: any DriveStore) { self.store = store }
+    private let cache: URL?
+    /// Version records are immutable, so they are cached by Drive file ID and
+    /// reused only while their bytes still match Drive's SHA-256.
+    init(store: any DriveStore, cache: URL? = DriveFrameBackup.defaultCache) {
+        self.store = store
+        self.cache = cache
+    }
 
+    static var defaultCache: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: "DriveVersions", directoryHint: .isDirectory)
+    }
+
+    private static func manifest(_ data: Data, for file: DriveFile) -> DriveFrameManifest? {
+        guard file.size.flatMap({ Int($0) }) == data.count, file.sha256Checksum?.lowercased() == FrameBackup.digest(data),
+              let manifest = try? JSONDecoder().decode(DriveFrameManifest.self, from: data), manifest.format == 1,
+              (try? FrameBackup.validateHeader(manifest.header)) != nil else { return nil }
+        return manifest
+    }
+
+    private func cached(_ file: DriveFile) -> DriveFrameManifest? {
+        guard let cache, let data = try? Data(contentsOf: cache.appending(path: file.id + ".json")) else { return nil }
+        return Self.manifest(data, for: file)
+    }
+
+    private func remember(_ data: Data, for file: DriveFile) {
+        guard let cache else { return }
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try? data.write(to: cache.appending(path: file.id + ".json"), options: .atomic)
+    }
+
+    static let parallelReads = 8
+
+    static let parallelUploads = 3
     private let tag = "silverlineBackup"
     private let rootKind = "root-v1", dataKind = "data-v1", blobKind = "blob-v1", frameKind = "frame-v1"
 
@@ -189,7 +241,7 @@ actor DriveFrameBackup {
 
     /// A read-only browse does not create anything in the user's Drive. The first
     /// explicit backup creates the app's own private file-scoped folder.
-    func library(create: Bool) async throws -> DriveLibrary? {
+    func library(create: Bool, progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> DriveLibrary? {
         let rootCandidates = try await store.list(query: "trashed = false and \(property(rootKind))")
         let root: DriveFile
         if let existing = ordered(rootCandidates).first { root = existing }
@@ -200,20 +252,43 @@ actor DriveFrameBackup {
         if let existing = ordered(dataCandidates).first { dataFolder = existing }
         else if create { dataFolder = try await store.createFolder(name: "Frame Data", parent: root.id, properties: [tag: dataKind]) }
         else { return nil }
-        let objects = try await store.list(query: children(dataFolder.id, kind: blobKind))
-        let blobs = Dictionary(grouping: objects.filter { $0.appProperties?["sha256"] != nil }) { $0.appProperties!["sha256"]! }
+        async let objectList = store.list(query: children(dataFolder.id, kind: blobKind))
         let files = try await store.list(query: children(root.id, kind: frameKind))
-        var library = DriveLibrary(root: root.id, dataFolder: dataFolder.id, blobs: blobs, versions: [])
+            .filter { $0.size.flatMap(Int64.init).map { $0 > 0 && $0 <= 4 * 1024 * 1024 } ?? false }
+        var manifests: [(DriveFile, DriveFrameManifest)] = []
+        var fetch: [DriveFile] = []
         for file in files {
-            try Task.checkCancellation()
-            let scratch = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: scratch) }
-            guard let size = file.size.flatMap(Int64.init), size > 0, size <= 4 * 1024 * 1024 else { continue }
-            try await store.download(id: file.id, to: scratch)
-            let (count, digest) = try FrameBackup.digestFile(scratch)
-            guard count == size, file.sha256Checksum == digest else { continue }
-            guard let manifest = try? JSONDecoder().decode(DriveFrameManifest.self, from: Data(contentsOf: scratch)), manifest.format == 1,
-                  (try? FrameBackup.validateHeader(manifest.header)) != nil else { continue }
+            if let manifest = cached(file) { manifests.append((file, manifest)) } else { fetch.append(file) }
+        }
+        await progress?(manifests.count, files.count)
+        let store = self.store
+        try await withThrowingTaskGroup(of: (DriveFile, Data?).self) { group in
+            var pending = fetch[...]
+            func launch() {
+                guard let file = pending.popFirst() else { return }
+                group.addTask {
+                    let scratch = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: scratch) }
+                    try await store.download(id: file.id, to: scratch)
+                    return (file, try? Data(contentsOf: scratch))
+                }
+            }
+            for _ in 0..<Self.parallelReads { launch() }
+            var done = manifests.count
+            while let (file, data) = try await group.next() {
+                if let data, let manifest = Self.manifest(data, for: file) {
+                    manifests.append((file, manifest))
+                    remember(data, for: file)
+                }
+                done += 1
+                await progress?(done, files.count)
+                launch()
+            }
+        }
+        let objects = try await objectList
+        let blobs = Dictionary(grouping: objects.filter { $0.appProperties?["sha256"] != nil }) { $0.appProperties!["sha256"]! }
+        var library = DriveLibrary(root: root.id, dataFolder: dataFolder.id, blobs: blobs, versions: [])
+        for (file, manifest) in manifests {
             let complete = manifest.header.entries.allSatisfy { library.blob(for: $0, preferred: manifest.blobs[$0.sha256]) != nil }
             library.versions.append(DriveFrameVersion(id: file.id, manifest: manifest, complete: complete))
         }
@@ -229,17 +304,36 @@ actor DriveFrameBackup {
             return BackupResult(library: library, filesUploaded: 0, bytesUploaded: 0, skipped: true)
         }
         var references: [String: String] = [:], uploaded = 0, total: Int64 = 0
+        var missing: [FrameBackup.Entry] = []
         for entry in prepared.header.entries {
-            try Task.checkCancellation()
-            if let existing = library.blob(for: entry) { references[entry.sha256] = existing.id; continue }
-            let source = prepared.folder.appending(path: entry.path)
-            let name = "\(entry.sha256)-\(source.lastPathComponent)"
-            let object = try await store.upload(file: source, name: name, parent: library.dataFolder,
-                properties: [tag: blobKind, "sha256": entry.sha256], expectedBytes: entry.bytes, expectedSHA256: entry.sha256)
-            guard object.matches(entry) else { throw FilmError.message("A Drive object could not be verified.") }
-            library.blobs[entry.sha256, default: []].append(object)
-            references[entry.sha256] = object.id
-            uploaded += 1; total += entry.bytes
+            if let existing = library.blob(for: entry) { references[entry.sha256] = existing.id }
+            else if !missing.contains(where: { $0.sha256 == entry.sha256 }) { missing.append(entry) }
+        }
+        // Upload a few objects at once; each is verified independently, and the
+        // version below is written only after all of them succeed.
+        let store = self.store, folder = prepared.folder, dataFolder = library.dataFolder, tag = self.tag, kind = blobKind
+        try await withThrowingTaskGroup(of: (FrameBackup.Entry, DriveFile).self) { group in
+            var pending = missing[...]
+            func launch() {
+                guard let entry = pending.popFirst() else { return }
+                group.addTask {
+                    let source = folder.appending(path: entry.path)
+                    let object = try await store.upload(file: source, name: "\(entry.sha256)-\(source.lastPathComponent)", parent: dataFolder,
+                        properties: [tag: kind, "sha256": entry.sha256], expectedBytes: entry.bytes, expectedSHA256: entry.sha256)
+                    guard object.matches(entry) else { throw FilmError.message("A Drive object could not be verified.") }
+                    return (entry, object)
+                }
+            }
+            for _ in 0..<Self.parallelUploads { launch() }
+            while let (entry, object) = try await group.next() {
+                library.blobs[entry.sha256, default: []].append(object)
+                references[entry.sha256] = object.id
+                uploaded += 1; total += entry.bytes
+                launch()
+            }
+        }
+        for entry in prepared.header.entries where references[entry.sha256] == nil {
+            throw FilmError.message("A Drive object could not be verified.")
         }
         let manifest = DriveFrameManifest(format: 1, header: prepared.header, backedUpAt: Date(), blobs: references)
         let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -249,6 +343,7 @@ actor DriveFrameBackup {
         let name = FrameBackup.archiveName(prepared.header, token: String(prepared.header.fingerprint.prefix(12))) + ".json"
         let version = try await store.upload(file: temporary, name: name, parent: library.root,
             properties: [tag: frameKind, "frameID": prepared.header.frameID.uuidString, "fingerprint": prepared.header.fingerprint], expectedBytes: bytes, expectedSHA256: sha)
+        if let written = try? Data(contentsOf: temporary) { remember(written, for: version) }
         library.versions.insert(DriveFrameVersion(id: version.id, manifest: manifest, complete: true), at: 0)
         return BackupResult(library: library, filesUploaded: uploaded, bytesUploaded: total, skipped: false)
     }

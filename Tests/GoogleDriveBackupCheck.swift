@@ -31,7 +31,11 @@ actor FakeDrive: DriveStore {
         return file
     }
 
+    var inFlight = 0, maxInFlight = 0
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile {
+        inFlight += 1; maxInFlight = max(maxInFlight, inFlight)
+        try await Task.sleep(for: .milliseconds(20))
+        inFlight -= 1
         var data = try Data(contentsOf: file)
         if corruptNextUpload, !data.isEmpty { data[0] ^= 0xff; corruptNextUpload = false }
         let stored = DriveFile(id: newID(), name: name, mimeType: "application/octet-stream", size: String(data.count),
@@ -45,7 +49,10 @@ actor FakeDrive: DriveStore {
         return stored
     }
 
+    var downloads = 0
+    func downloadCount() -> Int { downloads }
     func download(id: String, to destination: URL) async throws {
+        downloads += 1
         guard let item = items[id] else { throw FilmError.message("A Google Drive backup file is missing or inaccessible.") }
         try item.data.write(to: destination)
     }
@@ -53,6 +60,8 @@ actor FakeDrive: DriveStore {
     func remove(id: String) { items[id] = nil }
     func setCorrupt() { corruptNextUpload = true }
     func uploadCount() -> Int { uploads }
+    func peakUploads() -> Int { maxInFlight }
+    func names() -> [String] { items.values.map(\.file.name) }
 }
 
 @main struct GoogleDriveBackupCheck {
@@ -69,7 +78,8 @@ actor FakeDrive: DriveStore {
         }
         precondition(!frames.isEmpty, "No frames in \(source.path).")
         let drive = FakeDrive()
-        let service = DriveFrameBackup(store: drive)
+        let cache = root.appending(path: "cache")
+        let service = DriveFrameBackup(store: drive, cache: cache)
 
         // Browsing an empty Drive creates nothing.
         let browsed = try await service.library(create: false)
@@ -87,6 +97,13 @@ actor FakeDrive: DriveStore {
             print("Backed up \(frame.input.rawValue) \(frame.id): \(result.filesUploaded) files, \(result.bytesUploaded) bytes")
         }
 
+        // Microscope working buffers stay out of the backup, and objects upload in parallel.
+        let stored = await drive.names()
+        precondition(!stored.contains { $0.hasSuffix("exposure.bin") || $0.hasSuffix("dye.bin") }, "Uploaded a Microscope buffer.")
+        precondition(prepared.allSatisfy { !$0.header.entries.contains { FrameBackup.regenerated.contains(($0.path as NSString).lastPathComponent) } })
+        let peak = await drive.peakUploads()
+        precondition(peak > 1 && peak <= DriveFrameBackup.parallelUploads, "Expected parallel uploads, saw \(peak) at once.")
+
         // Unchanged frames are skipped; a fresh read of Drive finds every complete version.
         let before = await drive.uploadCount()
         for item in prepared {
@@ -97,6 +114,22 @@ actor FakeDrive: DriveStore {
         precondition(after == before)
         guard let reread = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
         precondition(reread.versions.count == frames.count && reread.versions.allSatisfy(\.complete))
+
+        // A new session reads version records from the cache, and refetches a tampered one.
+        let reads = await drive.downloadCount()
+        let reopened = DriveFrameBackup(store: drive, cache: cache)
+        let fromCache = try await reopened.library(create: false)
+        let afterCache = await drive.downloadCount()
+        precondition(fromCache?.versions.count == frames.count && afterCache == reads, "Cached version records were downloaded again.")
+        if let first = fromCache?.versions.first {
+            try Data("{}".utf8).write(to: cache.appending(path: first.id + ".json"))
+            let repaired = try await reopened.library(create: false)
+            let afterRepair = await drive.downloadCount()
+            precondition(repaired?.versions.count == frames.count && afterRepair == reads + 1, "A tampered cache entry was trusted.")
+        }
+        let uncached = DriveFrameBackup(store: drive, cache: nil)
+        let plain = try await uncached.library(create: false)
+        precondition(plain?.versions.count == frames.count)
 
         // Restore each frame and confirm it round-trips byte for byte.
         let library = Library(directory: local)
@@ -124,13 +157,14 @@ actor FakeDrive: DriveStore {
 
         // A corrupted upload is rejected before the frame version is committed.
         let fresh = FakeDrive()
-        let freshService = DriveFrameBackup(store: fresh)
+        let freshService = DriveFrameBackup(store: fresh, cache: nil)
         await fresh.setCorrupt()
         guard let empty = try await freshService.library(create: true) else { throw FilmError.message("No library.") }
         do { _ = try await freshService.backup(prepared[0], in: empty); preconditionFailure("Accepted a corrupted upload.") } catch {}
         let committed = try await freshService.library(create: false)
         precondition(committed?.versions.isEmpty == true, "Committed a version after a failed upload.")
 
-        print("Passed: Drive backup of \(frames.count) frame(s), incremental skip, fresh listing, byte-exact restore, missing-object detection, and corrupt-upload rejection.")
+        print("Peak parallel uploads: \(peak)")
+        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, missing-object detection, and corrupt-upload rejection.")
     }
 }
