@@ -170,6 +170,10 @@ enum FrameSync: Equatable, Sendable {
     // MARK: Account
 
     func restoreSignIn() async {
+        #if DEBUG
+        // Test launches use a library of their own and must not touch the real backups.
+        if ProcessInfo.processInfo.environment["SILVERLINE_TEST_RUN"] != nil { return }
+        #endif
         guard account == nil, !connecting else { return }
         connecting = true
         do { if let user = try await DriveSignIn.restore() { adopt(user) } } catch { message = error.localizedDescription }

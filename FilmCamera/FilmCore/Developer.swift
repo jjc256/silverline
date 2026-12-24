@@ -136,12 +136,13 @@ actor Developer {
             let dyeURL = run.appending(path: "dye.bin")
             try Task.checkCancellation()
             let metadata = Self.exportMetadata(for: frame, source: original)
-            try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata)
+            let identity = ExportIdentity(frame: frame.id, run: report.id)
+            try Self.encode(scan, width: width, height: height, type: .heic, to: run.appending(path: "scan.heic"), metadata: metadata, identity: identity)
             if let negative {
-                try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata)
+                try Self.encode(negative, width: width, height: height, type: .jpeg, to: run.appending(path: "negative.jpg"), metadata: metadata, identity: identity)
             }
-            try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata)
-            try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata)
+            try Self.encode(scan, width: width, height: height, type: .jpeg, to: run.appending(path: "scan.jpg"), metadata: metadata, identity: identity)
+            try Self.encode(scan, width: width, height: height, type: .tiff, to: run.appending(path: "scan.tiff"), metadata: metadata, identity: identity)
             try Self.writeJSON(Recipe(seed: frame.seed, stock: frame.stock, settings: settings,
                                       capture: frame.capture, input: frame.input, engine: Self.revision),
                                to: run.appending(path: "recipe.json"))
@@ -568,13 +569,13 @@ actor Developer {
         return frame.input == .imported ? nil : frame.date
     }
 
-    private static func exportMetadata(for frame: Frame, source: URL) -> CFDictionary {
+    private static func exportMetadata(for frame: Frame, source: URL) -> [String: Any] {
         var tiff: [String: Any] = [kCGImagePropertyTIFFSoftware as String: "Silverline"]
         var result: [String: Any] = [
             kCGImagePropertyOrientation as String: CGImagePropertyOrientation.up.rawValue,
             kCGImagePropertyTIFFDictionary as String: tiff
         ]
-        guard frame.input != .chart, frame.input != .multiple else { return result as CFDictionary }
+        guard frame.input != .chart, frame.input != .multiple else { return result }
         let properties = sourceProperties(frame.input == .hdr ? source.deletingLastPathComponent().appending(path: HDRBracket.filename(1)) : source)
         let sourceTIFF = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
         let sourceEXIF = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
@@ -615,10 +616,11 @@ actor Developer {
         if let gps = properties[kCGImagePropertyGPSDictionary as String] {
             result[kCGImagePropertyGPSDictionary as String] = gps
         }
-        return result as CFDictionary
+        return result
     }
 
-    private static func encode(_ buffer: any MTLBuffer, width: Int, height: Int, type: UTType, to url: URL, metadata: CFDictionary) throws {
+    private static func encode(_ buffer: any MTLBuffer, width: Int, height: Int, type: UTType, to url: URL, metadata: [String: Any],
+                               identity: ExportIdentity) throws {
         let graphics = CGContext(data: buffer.contents(), width: width, height: height, bitsPerComponent: 8,
                                  bytesPerRow: width * 4, space: SceneDecoder.display,
                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -628,13 +630,56 @@ actor Developer {
               let destination = CGImageDestinationCreateWithURL(temporary as CFURL, type.identifier as CFString, 1, nil) else {
             throw FilmError.message("Could not create a \(type.identifier) export.")
         }
-        CGImageDestinationAddImage(destination, image, metadata)
+        var metadata = metadata
+        var exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        exif[kCGImagePropertyExifImageUniqueID as String] = identity.imageID(for: url.lastPathComponent)
+        metadata[kCGImagePropertyExifDictionary as String] = exif
+        CGImageDestinationAddImageAndMetadata(destination, image, identity.xmp(for: url.lastPathComponent), metadata as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw FilmError.message("Image export failed.") }
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
         } else {
             try FileManager.default.moveItem(at: temporary, to: url)
         }
+    }
+}
+
+/// Tells apart the files of different developments, which share a capture date and camera
+/// settings, so photo services don't take one for a copy of another. XMP's original document
+/// ID still names the frame they all came from.
+struct ExportIdentity: Sendable {
+    let frame, run: UUID
+    static let movieKey = AVMetadataIdentifier(rawValue: "mdta/app.silverline.development")
+
+    /// 32 hexadecimal digits, as EXIF requires. Each file of a development has its own.
+    func imageID(for file: String) -> String {
+        SHA256.hash(data: Data("\(run.uuidString)/\(file)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func xmp(for file: String) -> CGImageMetadata {
+        let metadata = CGImageMetadataCreateMutable()
+        CGImageMetadataRegisterNamespaceForPrefix(metadata, "http://ns.adobe.com/xap/1.0/mm/" as CFString, "xmpMM" as CFString, nil)
+        for (name, value) in [("DocumentID", "xmp.did:" + imageID(for: file)), ("InstanceID", "xmp.iid:" + imageID(for: file)),
+                              ("OriginalDocumentID", "xmp.did:" + frame.uuidString.lowercased())] {
+            CGImageMetadataSetValueWithPath(metadata, nil, "xmpMM:\(name)" as CFString, value as CFString)
+        }
+        return metadata
+    }
+
+    var movie: [AVMetadataItem] {
+        let item = AVMutableMetadataItem()
+        item.identifier = Self.movieKey
+        item.dataType = kCMMetadataBaseDataType_UTF8 as String
+        item.value = run.uuidString as NSString
+        return [item]
+    }
+
+    /// The name a development's file is shared or saved under, such as Silverline-1A2B3C4D-5E6F7A8B.heic.
+    func filename(for file: String) -> String {
+        let name = file as NSString
+        // A film and its first frame need different names, or they could be paired as a Live Photo.
+        let kind = name.deletingPathExtension == "scan" ? "" : "-" + name.deletingPathExtension
+        return "Silverline-\(frame.uuidString.prefix(8))-\(run.uuidString.prefix(8))\(kind).\(name.pathExtension)"
     }
 }
 
@@ -703,7 +748,7 @@ extension Developer {
                 await progress(.init(stage: "Analyzing camera motion", tiles: 0, total: total,
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 stabilization = try await VideoStabilization.analyze(movie: original, recipe: recipe,
-                    digitalZoom: frame.capture.digitalZoomFactor ?? 1, frameLimit: total) { analyzed in
+                    digitalZoom: recipe.widestZoom(initial: frame.capture.digitalZoomFactor ?? 1), frameLimit: total) { analyzed in
                     await progress(.init(stage: "Analyzing camera motion", tiles: analyzed, total: total,
                                          tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 }
@@ -734,7 +779,10 @@ extension Developer {
             template.stages = [:]
             template.thermals = []
             let frameTemplate = template
-            let zoom = frame.capture.digitalZoomFactor ?? 1
+            let initialZoom = frame.capture.digitalZoomFactor ?? 1
+            let zoom = recipe.widestZoom(initial: initialZoom)
+            let zooming = recipe.zooms?.isEmpty == false
+            var clipStart: CMTime?
             let stabilizationPlan = stabilization
             func readNext() -> Task<VideoInput, Error>? {
                 guard readIndex < total else { return nil }
@@ -744,14 +792,18 @@ extension Developer {
                     let time = CMSampleBufferGetPresentationTimeStamp(sample)
                     let duration = CMSampleBufferGetDuration(sample)
                     readIndex += 1
+                    if clipStart == nil { clipStart = time }
+                    let closer = zooming ? recipe.zoom(at: CMTimeSubtract(time, clipStart ?? time).seconds, initial: initialZoom) / zoom : 1
                     // The decoder owns a retained pixel buffer until it has copied the
                     // scene into independent linear storage. It never writes the buffer.
                     nonisolated(unsafe) let retained = pixels
                     return Task.detached {
                         try Task.checkCancellation()
-                        var scene = try LogVideoDecoder.scene(retained, recipe: recipe, zoom: zoom, maxLongSide: 1920)
+                        var scene = try LogVideoDecoder.scene(retained, recipe: recipe, zoom: zoom, maxLongSide: zooming ? .greatestFiniteMagnitude : 1920)
                         scene = SceneDecoder.denoiseVideo(scene, noiseReduction: settings.rawNoiseReduction)
-                        if let stabilizationPlan { scene = stabilizationPlan.apply(scene, at: position) }
+                        if zooming {
+                            scene = VideoStabilization.reframe(scene, closer: closer, stabilization: stabilizationPlan, at: position, maxLongSide: 1920)
+                        } else if let stabilizationPlan { scene = stabilizationPlan.apply(scene, at: position) }
                         scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
                         return VideoInput(index: position, time: time, duration: duration, scene: scene)
                     }
@@ -800,20 +852,21 @@ extension Developer {
                 if index == 0 {
                     firstTime = time
                     let metadata = Self.exportMetadata(for: frame, source: original)
+                    let identity = ExportIdentity(frame: frame.id, run: report.id)
                     try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .heic,
-                                    to: run.appending(path: "scan.heic"), metadata: metadata)
+                                    to: run.appending(path: "scan.heic"), metadata: metadata, identity: identity)
                     try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .jpeg,
-                                    to: run.appending(path: "scan.jpg"), metadata: metadata)
+                                    to: run.appending(path: "scan.jpg"), metadata: metadata, identity: identity)
                     if let negative = developed.negative {
                         try Self.encode(negative, width: developed.width, height: developed.height, type: .jpeg,
-                                        to: run.appending(path: "negative.jpg"), metadata: metadata)
+                                        to: run.appending(path: "negative.jpg"), metadata: metadata, identity: identity)
                     }
                     if let jpeg = context.jpegRepresentation(of: SceneDecoder.frame(input.scene, maxLongSide: 960), colorSpace: SceneDecoder.display) {
                         try jpeg.write(to: run.appending(path: "linear.jpg"), options: .atomic)
                     }
                     film = try FilmMovieWriter(url: audioTrack == nil ? movieURL : pictureURL,
                                                width: developed.width, height: developed.height,
-                                               frameRate: recipe.frameRate, start: time)
+                                               frameRate: recipe.frameRate, start: time, metadata: identity.movie)
                 }
                 if verifyPixels {
                     let bytes = Data(bytesNoCopy: developed.scan.contents(), count: developed.width * developed.height * 4, deallocator: .none)
@@ -852,7 +905,8 @@ extension Developer {
                 await progress(.init(stage: "Adding original audio", tiles: index, total: total,
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 try await Self.muxAudio(audioTrack, from: firstTime, through: end,
-                                        picture: pictureURL, destination: movieURL)
+                                        picture: pictureURL, destination: movieURL,
+                                        metadata: ExportIdentity(frame: frame.id, run: report.id).movie)
                 try? FileManager.default.removeItem(at: pictureURL)
             }
             report.stages["Frames developed"] = Double(index)
@@ -881,7 +935,7 @@ extension Developer {
     /// A separate passthrough mux avoids relying on the encoder and audio reader
     /// to make progress in lockstep. Source timestamps preserve A/V sync.
     private static func muxAudio(_ audio: AVAssetTrack, from start: CMTime, through end: CMTime,
-                                 picture: URL, destination: URL) async throws {
+                                 picture: URL, destination: URL, metadata: [AVMetadataItem]) async throws {
         let source = AVURLAsset(url: picture)
         guard let video = try await source.loadTracks(withMediaType: .video).first else {
             throw FilmError.message("The developed film has no picture track.")
@@ -904,6 +958,7 @@ extension Developer {
             throw FilmError.message("The developed film could not be exported.")
         }
         try Task.checkCancellation()
+        exporter.metadata = metadata
         try await exporter.export(to: destination, as: .mov)
         try Task.checkCancellation()
     }
@@ -914,8 +969,9 @@ final class FilmMovieWriter: @unchecked Sendable {
     private let writer: AVAssetWriter
     private let video: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
-    init(url: URL, width: Int, height: Int, frameRate: Double, start: CMTime) throws {
+    init(url: URL, width: Int, height: Int, frameRate: Double, start: CMTime, metadata: [AVMetadataItem]) throws {
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        writer.metadata = metadata
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,

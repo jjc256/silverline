@@ -102,6 +102,8 @@ struct Frame: Codable, Identifiable, Sendable {
     private(set) var active: UUID?
     private(set) var progress: DevelopmentProgress?
     private(set) var paused = false
+    /// The queue stopped by itself, for heat or a failed save, rather than because someone paused it.
+    @ObservationIgnored private var pausedAutomatically = false
     var notice: String?
     var photosCheckProgress: String?
     private(set) var backupInProgress = false
@@ -269,7 +271,16 @@ struct Frame: Codable, Identifiable, Sendable {
             frame.error = nil
             do { try save(frame) } catch { notice = error.localizedDescription }
         }
+        // Asking for a development restarts a queue that stopped by itself, but not one paused by hand.
+        if pausedAutomatically { paused = false; pausedAutomatically = false }
         startNext()
+    }
+
+    func pauseAutomatically() {
+        // Keep a pause made by hand while the frame was still winding down.
+        guard !paused else { return }
+        paused = true
+        pausedAutomatically = true
     }
 
     /// Record only a successfully exported development. A concurrent redevelop
@@ -499,6 +510,7 @@ struct Frame: Codable, Identifiable, Sendable {
 
     func toggleQueue() {
         paused.toggle()
+        pausedAutomatically = false
         if paused { task?.cancel() } else { startNext() }
     }
 
@@ -572,7 +584,7 @@ struct Frame: Codable, Identifiable, Sendable {
                 startNext()
             } catch {
                 notice = error.localizedDescription
-                paused = true
+                pauseAutomatically()
             }
             return
         }
@@ -596,7 +608,7 @@ struct Frame: Codable, Identifiable, Sendable {
             } catch is DevelopmentPause {
                 frame.state = .paused
                 frame.error = DevelopmentPause.hot.localizedDescription
-                paused = true
+                pauseAutomatically()
             } catch {
                 frame.state = .attention
                 frame.error = error.localizedDescription
@@ -607,7 +619,7 @@ struct Frame: Codable, Identifiable, Sendable {
             }
             do { try save(frame) } catch {
                 notice = error.localizedDescription
-                paused = true
+                pauseAutomatically()
             }
             progress = nil
             active = nil

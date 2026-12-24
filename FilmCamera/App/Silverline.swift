@@ -25,6 +25,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
         _library = State(initialValue: library)
         _sync = State(initialValue: DriveSync(library: library))
         DriveSync.registerBackgroundTask()
+        PhotosExport.clearNamedFiles()
     }
 
     var body: some Scene {
@@ -164,7 +165,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
                 let url = existing.run(finished, in: library.directory).appending(path: "scan.heic")
                 let result: String
                 do {
-                    try await PhotosExport.save(url)
+                    try await PhotosExport.save(url, as: ExportIdentity(frame: existing.id, run: finished))
                     try library.recordPhotosSave(frame: existing.id, run: finished)
                     result = "saved"
                 } catch {
@@ -340,6 +341,8 @@ private struct Workbench: View {
                     let preview = await LogVideoDecoder.poster(movie: recording.movie, recipe: recording.recipe,
                                                                zoom: recording.info.digitalZoomFactor ?? 1)
                     try library.adoptVideo(recording, preview: preview, stock: stock)
+                    // Zooming while recording can end past another lens's range. Change to that lens now.
+                    changeZoom(camera.zoom)
                     if let interruption = recording.recipe.interruption {
                         library.notice = "Recording preserved before interruption: \(interruption)"
                     } else if recording.recipe.droppedFrames > 0 || (recording.recipe.droppedAudioSamples ?? 0) > 0 {
@@ -1917,10 +1920,10 @@ private struct FrameView: View {
             .buttonStyle(.bordered)
             .disabled(savingPhoto || frame.savedToPhotos)
             Menu("Export", systemImage: "square.and.arrow.up") {
-                ShareLink("Developed film (HEVC)", item: film)
-                ShareLink("First frame scan", item: run.appending(path: "scan.heic"))
+                ShareLink("Developed film (HEVC)", item: PhotosExport.named("film.mov", in: run, frame: frame.id))
+                ShareLink("First frame scan", item: PhotosExport.named("scan.heic", in: run, frame: frame.id))
                 if !frame.displayedStock.isNeutral {
-                    ShareLink("First frame negative", item: run.appending(path: "negative.jpg"))
+                    ShareLink("First frame negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame.id))
                 }
                 ShareLink("Recipe", item: run.appending(path: "recipe.json"))
             }
@@ -1937,7 +1940,7 @@ private struct FrameView: View {
                 let captureDate = frame.input == .video ? frame.date
                     : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
                 try await library.withRetainedDevelopment(frame: frame.id, run: run) {
-                    try await PhotosExport.save(url, captureDate: captureDate, video: video)
+                    try await PhotosExport.save(url, as: ExportIdentity(frame: frame.id, run: run), captureDate: captureDate, video: video)
                 }
                 do { try library.recordPhotosSave(frame: frame.id, run: run) }
                 catch { library.notice = "Saved to Photos, but the saved status could not be recorded: \(error.localizedDescription)" }
@@ -2021,14 +2024,14 @@ private struct FrameView: View {
                 }
                 Spacer()
                 Menu("Export", systemImage: "square.and.arrow.up") {
-                    ShareLink("HEIC scan", item: run.appending(path: "scan.heic"))
+                    ShareLink("HEIC scan", item: PhotosExport.named("scan.heic", in: run, frame: frame.id))
                     if files.isReadableFile(atPath: run.appending(path: "scan.jpg").path) {
-                        ShareLink("JPEG scan", item: run.appending(path: "scan.jpg"))
+                        ShareLink("JPEG scan", item: PhotosExport.named("scan.jpg", in: run, frame: frame.id))
                     }
                     if files.isReadableFile(atPath: run.appending(path: "scan.tiff").path) {
-                        ShareLink("TIFF scan", item: run.appending(path: "scan.tiff"))
+                        ShareLink("TIFF scan", item: PhotosExport.named("scan.tiff", in: run, frame: frame.id))
                     }
-                    if hasNegative { ShareLink("Negative", item: run.appending(path: "negative.jpg")) }
+                    if hasNegative { ShareLink("Negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame.id)) }
                     if files.isReadableFile(atPath: run.appending(path: "recipe.json").path) {
                         ShareLink("Recipe", item: run.appending(path: "recipe.json"))
                     }
@@ -2146,6 +2149,12 @@ private struct FrameView: View {
                     Button("Resume development queue") { library.toggleQueue() }
                 }
             }
+        } else if library.paused {
+            Text("Queued. The development queue is paused.").font(.subheadline).foregroundStyle(.secondary)
+            Button("Resume development queue") { library.toggleQueue() }.buttonStyle(.bordered)
+        } else {
+            Text(library.active == nil ? "Queued. Development starts when the current backup operation finishes." : "Queued. Another frame is developing.")
+                .font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -2190,6 +2199,29 @@ private struct FrameView: View {
 }
 
 enum PhotosExport {
+    private static let sharing = FileManager.default.temporaryDirectory.appending(path: "Exports", directoryHint: .isDirectory)
+
+    /// Removes the names given to shared files in earlier launches.
+    static func clearNamedFiles() { try? FileManager.default.removeItem(at: sharing) }
+
+    /// The same file under a name of its own. Every development is stored as "scan.heic" or
+    /// "film.mov", which other apps would see as one repeated photo. This is a second link to
+    /// the stored file, so it takes no extra space.
+    static func named(_ file: String, in run: URL, frame: UUID) -> URL {
+        let url = run.appending(path: file), files = FileManager.default
+        guard let id = UUID(uuidString: run.lastPathComponent) else { return url }
+        let link = sharing.appending(path: ExportIdentity(frame: frame, run: id).filename(for: file))
+        func number(_ url: URL) -> Int? { (try? files.attributesOfItem(atPath: url.path))?[.systemFileNumber] as? Int }
+        guard let stored = number(url) else { return url }
+        if number(link) == stored { return link }
+        do {
+            try files.createDirectory(at: sharing, withIntermediateDirectories: true)
+            try? files.removeItem(at: link)
+            try files.linkItem(at: url, to: link)
+            return link
+        } catch { return url }
+    }
+
     struct CheckSummary: Codable, Sendable {
         var eligible = 0
         var matched = 0
@@ -2264,6 +2296,10 @@ enum PhotosExport {
             } else { unreadable += 1 }
         }
         guard !candidates.isEmpty else { return ([], 0, unreadable) }
+        // Earlier versions saved every development under the same name.
+        let names = Set(["film.mov", "scan.heic"] + candidates.map {
+            ExportIdentity(frame: $0.frame, run: $0.run).filename(for: $0.url.lastPathComponent).lowercased()
+        })
         let assets = PHAsset.fetchAssets(with: nil)
         var matched: [Candidate] = []
         var checked = 0
@@ -2282,8 +2318,7 @@ enum PhotosExport {
             for resource in PHAssetResource.assetResources(for: asset) {
                 guard resource.type == (isVideo ? .video : .photo) else { continue }
                 let name = resource.originalFilename.lowercased()
-                let expectedName = isVideo ? "film.mov" : "scan.heic"
-                guard name == expectedName || dateMatch else { continue }
+                guard names.contains(name) || dateMatch else { continue }
                 checked += 1
                 if checked == 1 || checked.isMultiple(of: 5) {
                     await progress("Checking Photos · \(checked) files · \(matched.count) found")
@@ -2330,7 +2365,7 @@ enum PhotosExport {
         }
     }
 
-    nonisolated static func save(_ url: URL, captureDate: Date? = nil, video: Bool = false) async throws {
+    nonisolated static func save(_ url: URL, as identity: ExportIdentity, captureDate: Date? = nil, video: Bool = false) async throws {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw FilmError.message("This scan file is unavailable. Redevelop the frame before saving it.")
         }
@@ -2342,7 +2377,9 @@ enum PhotosExport {
         try await PHPhotoLibrary.shared().performChanges { @Sendable in
             let request = PHAssetCreationRequest.forAsset()
             if let captureDate { request.creationDate = captureDate }
-            request.addResource(with: video ? .video : .photo, fileURL: url, options: nil)
+            let options = PHAssetResourceCreationOptions()
+            options.originalFilename = identity.filename(for: url.lastPathComponent)
+            request.addResource(with: video ? .video : .photo, fileURL: url, options: options)
         }
     }
 }

@@ -64,6 +64,8 @@ struct VideoRecipe: Codable, Sendable {
     var interruption: String?
     /// Timestamped gyroscope readings, relative to the first recorded video frame.
     var motion: VideoGyroTrack?
+    /// Digital zoom changes during the take, oldest first. Empty or missing if it stayed the same.
+    var zooms: [VideoZoom]?
     /// Bytes per packed sensor row, recorded for diagnostics.
     var rawRowBytes: Int?
 
@@ -298,7 +300,8 @@ final class BayerBinningEncoder: @unchecked Sendable {
         if (max(max(q.x, q.y), max(q.z, q.w)) >= p.clip) return float3(max(r, max(g, b)));
         return float3(r, g, b);
     }
-    // Viewfinder image: scene-linear color, a soft highlight shoulder, then the sRGB curve.
+    // Viewfinder image: scene-linear color, a soft highlight shoulder, the sRGB curve, then a
+    // contrast and saturation boost by eye, so it looks as lively as the photo viewfinder.
     kernel void previewFrame(device const uchar* raw [[buffer(0)]], constant Parameters& p [[buffer(1)]],
                              constant float3x3& matrix [[buffer(2)]], constant uint2& size [[buffer(3)]],
                              texture2d<float, access::write> image [[texture(0)]],
@@ -312,6 +315,9 @@ final class BayerBinningEncoder: @unchecked Sendable {
         float3 light = max(matrix * (camera * 0.25f), 0.0f);
         light = select(light, 0.5f + 0.5f * (1 - exp(-2 * (light - 0.5f))), light > 0.5f);
         float3 shown = select(light * 12.92f, 1.055f * pow(light, float3(1.0f / 2.4f)) - 0.055f, light > 0.0031308f);
+        shown = clamp(shown, 0.0f, 1.0f);
+        shown = mix(shown, shown * shown * (3 - 2 * shown), 0.4f);
+        shown = mix(float3(dot(shown, float3(0.2126f, 0.7152f, 0.0722f))), shown, 1.75f);
         image.write(float4(clamp(shown, 0.0f, 1.0f), 1), gid);
     }
     inline float quantize(float v) { return round(v * 1023.0f) * 64.0f / 65535.0f; }
@@ -646,6 +652,31 @@ enum LogVideoDecoder {
     }
 }
 
+/// The digital zoom from `time` on, in seconds after the first recorded frame.
+struct VideoZoom: Codable, Sendable, Equatable {
+    let time, factor: Double
+
+    /// Moves a fraction of the way to the requested zoom with each frame, so jumping to a
+    /// zoom stop becomes a quick, smooth move.
+    static func step(from current: Double, toward target: Double) -> Double {
+        let next = current * pow(target / current, 0.3)
+        return abs(log(target / next)) < 0.002 ? target : next
+    }
+}
+
+extension VideoRecipe {
+    /// The widest framing of the take, which sets the film's size and the stabilizer's view.
+    func widestZoom(initial: Double) -> Double {
+        max(1, ([initial] + (zooms ?? []).map(\.factor)).filter(\.isFinite).min() ?? 1)
+    }
+
+    func zoom(at time: Double, initial: Double) -> Double {
+        // Half a frame of slack absorbs timestamp rounding.
+        let factor = zooms?.last { $0.time <= time + 0.5 / VideoLog.frameRate }?.factor ?? initial
+        return factor.isFinite ? max(1, factor) : 1
+    }
+}
+
 struct VideoGyroSample: Codable, Sendable {
     let time, x, y, z: Double
 }
@@ -758,6 +789,28 @@ struct VideoStabilization: Sendable {
             .concatenating(.init(scaleX: zoom, y: zoom))
             .concatenating(.init(translationX: extent.midX, y: extent.midY))
         return image.transformed(by: transform).cropped(to: extent)
+    }
+
+    /// Stabilizes and zooms a frame in one step. `image` shows the take's widest framing at full
+    /// resolution, and `closer` is how much further this frame is zoomed in. Every frame comes
+    /// out the same size, and a close crop keeps the sensor's detail.
+    static func reframe(_ image: CIImage, closer: Double, stabilization: VideoStabilization?, at index: Int, maxLongSide: CGFloat) -> CIImage {
+        let extent = image.extent
+        let fit = min(1, maxLongSide / max(extent.width, extent.height))
+        let size = CGSize(width: (extent.width * fit / 2).rounded(.down) * 2, height: (extent.height * fit / 2).rounded(.down) * 2)
+        var transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
+        var scale = max(1, closer)
+        if let stabilization, stabilization.poses.indices.contains(index), stabilization.zoom > 1 {
+            let pose = stabilization.poses[index]
+            transform = transform.concatenating(.init(rotationAngle: pose.angle))
+                .concatenating(.init(translationX: pose.x * extent.width / stabilization.proxySize.width,
+                                     y: pose.y * extent.height / stabilization.proxySize.height))
+            scale *= stabilization.zoom
+        }
+        return image.transformed(by: transform
+            .concatenating(.init(scaleX: scale * size.width / extent.width, y: scale * size.height / extent.height))
+            .concatenating(.init(translationX: size.width / 2, y: size.height / 2)))
+            .cropped(to: CGRect(origin: .zero, size: size))
     }
 
     /// Smooth the camera trajectory symmetrically, preserving a slow deliberate pan.

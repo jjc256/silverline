@@ -20,6 +20,28 @@ import Foundation
             return try library.capture(data: data, preview: nil, input: .heic, info: CaptureInfo(), stock: stock)
         }
 
+        // Resuming a frame restarts a queue that stopped for heat, but not one paused by hand.
+        do {
+            let queue = Library(directory: directory.appending(path: "queue"))
+            let data = context.heifRepresentation(of: CIImage(color: .gray).cropped(to: area), format: .RGBA8, colorSpace: SceneDecoder.display)!
+            let frame = try queue.capture(data: data, preview: nil, input: .heic, info: CaptureInfo(), stock: stock)
+            queue.toggleQueue()
+            queue.pauseAutomatically()
+            queue.enqueue([frame.id])
+            precondition(queue.paused && queue.active == nil && queue.frames[0].state == .queued, "Queueing a frame restarted a queue paused by hand.")
+            queue.toggleQueue()
+            precondition(queue.active == frame.id, "Resuming the queue didn't start its frame.")
+            queue.cancelActive()
+
+            let hot = Library(directory: directory.appending(path: "hot"))
+            let warm = try hot.capture(data: data, preview: nil, input: .heic, info: CaptureInfo(), stock: stock)
+            hot.pauseAutomatically()
+            precondition(hot.paused)
+            hot.enqueue([warm.id])
+            precondition(!hot.paused && hot.active == warm.id && hot.frames[0].state == .developing, "A frame resumed after a heat pause stayed queued.")
+            hot.cancelActive()
+        }
+
         func sample(_ image: CIImage) -> SIMD4<Float> {
             var pixel = SIMD4<Float>.zero
             context.render(image, toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: 30, y: 30, width: 1, height: 1),

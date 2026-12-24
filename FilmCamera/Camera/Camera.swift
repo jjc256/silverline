@@ -44,26 +44,36 @@ struct Shot: Sendable {
 
     var rearLenses: [Lens] { lenses.filter { !$0.front }.sorted { $0.opticalZoom < $1.opticalZoom } }
     var isFront: Bool { lenses.first { $0.id == selected }?.front == true }
-    var minimumZoom: CGFloat { isFront ? 1 : rearLenses.first?.opticalZoom ?? 1 }
-    var maximumZoom: CGFloat { isFront ? 3 : max(3, (rearLenses.last?.opticalZoom ?? 1) * 3) }
-    var canAdjustZoom: Bool { input != nil && (!busy || zooming) && !recording }
+    private var opticalZoom: CGFloat { lenses.first { $0.id == selected }?.opticalZoom ?? 1 }
+    /// A recording stays on the lens it started with, so it can't zoom out past that lens.
+    var minimumZoom: CGFloat { isFront ? 1 : recording ? opticalZoom : rearLenses.first?.opticalZoom ?? 1 }
+    var maximumZoom: CGFloat {
+        if isFront { return 3 }
+        // Far enough to reach the next lens's view, which the recording can't switch to.
+        if recording { return max(zoom, opticalZoom * 3, rearLenses.first { $0.opticalZoom > opticalZoom }?.opticalZoom ?? 1) }
+        return max(3, (rearLenses.last?.opticalZoom ?? 1) * 3)
+    }
+    var canAdjustZoom: Bool { input != nil && (!busy || zooming) }
     var zoomDetents: [CGFloat] {
         var levels = isFront ? [CGFloat(1)] : rearLenses.map(\.opticalZoom)
         if !isFront, minimumZoom <= 2, maximumZoom >= 2,
            !levels.contains(where: { abs($0 - 2) < 0.05 }) {
             levels.append(2)
         }
-        return levels.sorted()
+        return levels.filter { !recording || ($0 >= minimumZoom - 0.001 && $0 <= maximumZoom + 0.001) }.sorted()
     }
     var cropFactor: CGFloat {
-        let optical = lenses.first { $0.id == selected }?.opticalZoom ?? 1
-        return max(1, zoom / optical)
+        max(1, zoom / opticalZoom)
     }
 
     func setZoom(_ requested: CGFloat) async {
-        guard input != nil, (!busy || zooming), !recording, requested.isFinite else { return }
+        guard input != nil, (!busy || zooming), requested.isFinite else { return }
         zoom = min(maximumZoom, max(minimumZoom, requested))
         hardware.setMeterCrop(cropFactor)
+        if recording {
+            hardware.setVideoZoom(cropFactor)
+            return
+        }
         guard !isFront, !zooming else { return }
         zooming = true
         defer { zooming = false }
@@ -273,6 +283,9 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let videoMotion = VideoMotionRecorder()
     private var videoFieldOfView: Double = 0
     private var videoFirstHostTime: Double?
+    /// The zoom asked for, the zoom the latest frame reached, and the changes recorded so far.
+    private var videoZoomTarget = 1.0, videoZoom = 1.0
+    private var videoZooms: [VideoZoom] = []
     /// Capture time at which the encoder was ready. Older queued frames are not part of the take.
     private var videoStart = CMTime.invalid
     private var encoderWarmed = false
@@ -539,6 +552,9 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     self.videoMotion.start()
                     self.videoFieldOfView = fieldOfView
                     self.videoFirstHostTime = nil
+                    self.videoZoomTarget = max(1, Double(cropFactor))
+                    self.videoZoom = self.videoZoomTarget
+                    self.videoZooms = []
                     self.videoRotation = Double(rotation)
                     self.videoInfo = info
                     self.videoWriter = nil
@@ -569,12 +585,17 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
+    /// Zooms the recording in progress. The crop is applied when the video is developed.
+    func setVideoZoom(_ factor: CGFloat) {
+        videoQueue.async { self.videoZoomTarget = max(1, Double(factor)) }
+    }
+
     func stopVideo() async throws -> Recording {
-        let (writer, target, recipe, info, error, dropped, drops, motion) = await withCheckedContinuation { continuation in
+        let (writer, target, recipe, info, error, dropped, drops, motion, zooms) = await withCheckedContinuation { continuation in
             videoQueue.async {
                 let motion = self.videoMotion.stop(relativeTo: self.videoFirstHostTime, fieldOfView: self.videoFieldOfView)
                 let result = (self.videoWriter, self.videoTarget, self.videoRecipe, self.videoInfo, self.videoError,
-                              self.droppedFrames + self.lateFrames, self.videoDrops, motion)
+                              self.droppedFrames + self.lateFrames, self.videoDrops, motion, self.videoZooms)
                 self.videoTarget = nil
                 self.videoWriter = nil
                 continuation.resume(returning: result)
@@ -603,6 +624,7 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         recipe.hasAudio = writer.hasAudio
         recipe.motion = motion
+        recipe.zooms = zooms.isEmpty ? nil : zooms
         var finishedInfo = info
         finishedInfo.duration = recipe.duration
         finishedInfo.pixelWidth = recipe.width
@@ -712,6 +734,10 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 try encoder.encode(raw: base, rowBytes: rowBytes, rows: rows, recipe: recipe, into: output, preview: image)
             }
             if accepted, let image { bayerPreview.show(image) }
+            if accepted, videoZoom != videoZoomTarget, let first = writer.firstTime {
+                videoZoom = VideoZoom.step(from: videoZoom, toward: videoZoomTarget)
+                videoZooms.append(.init(time: CMTimeSubtract(time, first).seconds, factor: videoZoom))
+            }
             if accepted, videoFirstHostTime == nil {
                 let host = CMClockGetHostTimeClock()
                 let hostTime = session.synchronizationClock.map { CMSyncConvertTime(time, from: $0, to: host) } ?? time

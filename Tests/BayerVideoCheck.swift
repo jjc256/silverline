@@ -10,6 +10,7 @@ import simd
         setvbuf(stdout, nil, _IONBF, 0)
         try checkStabilization()
         try checkDenoising()
+        try checkZoom()
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "bayer-video-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -97,10 +98,17 @@ import simd
         for x in stride(from: 10, to: shownWidth - 2, by: 3) {
             for y in [12, CVPixelBufferGetHeight(shown) * 3 / 4] {
                 let value = (expected(x * 2, y * 2) + expected(x * 2 + 1, y * 2)) / 2
-                for (channel, light) in [(2, value.x), (1, value.y), (0, value.z)] {
-                    let soft = light > 0.5 ? 0.5 + 0.5 * (1 - exp(-2 * (light - 0.5))) : light
-                    let code = soft > 0.0031308 ? 1.055 * pow(soft, 1 / 2.4) - 0.055 : 12.92 * soft
-                    worst = max(worst, abs(Float(shownBytes[y * shownRow + x * 4 + channel]) / 255 - code))
+                // Soft shoulder, sRGB curve, then the viewfinder's contrast and saturation boost.
+                var code = SIMD3<Float>.zero
+                for channel in 0..<3 {
+                    let light = value[channel], soft = light > 0.5 ? 0.5 + 0.5 * (1 - exp(-2 * (light - 0.5))) : light
+                    let plain = min(1, soft > 0.0031308 ? 1.055 * pow(soft, 1 / 2.4) - 0.055 : 12.92 * soft)
+                    code[channel] = plain + 0.4 * (plain * plain * (3 - 2 * plain) - plain)
+                }
+                let luma = simd_dot(code, SIMD3(0.2126, 0.7152, 0.0722))
+                for channel in 0..<3 {
+                    let boosted = min(1, max(0, luma + 1.75 * (code[channel] - luma)))
+                    worst = max(worst, abs(Float(shownBytes[y * shownRow + x * 4 + 2 - channel]) / 255 - boosted))
                 }
             }
         }
@@ -243,6 +251,19 @@ import simd
             referenceDigests = digests
             print("Scheduling mode", mode, "identical", digests.count, "frames")
         }
+        // The same clip with a zoom in the middle develops to a film of the same size.
+        var zoomed = recipe
+        zoomed.zooms = [.init(time: 0.1, factor: 1.4), .init(time: 0.25, factor: 2)]
+        try zoomed.write(beside: movie)
+        let zoomRun = folder.appending(path: "zoom")
+        try FileManager.default.createDirectory(at: zoomRun, withIntermediateDirectories: true)
+        _ = try await Developer(resources: resources).renderVideo(frame: frame, directory: folder, run: zoomRun, settings: settings,
+                                                                  report: report, sourceOverride: movie, maxFrames: 12) { _ in }
+        try recipe.write(beside: movie)
+        let zoomTrack = try await AVURLAsset(url: zoomRun.appending(path: "film.mov")).loadTracks(withMediaType: .video).first!
+        guard try await zoomTrack.load(.naturalSize) == CGSize(width: size.width, height: size.height) else {
+            throw FilmError.message("A zoomed clip developed to the wrong size.")
+        }
         let film = AVURLAsset(url: run.appending(path: "film.mov"))
         let filmTrack = try await film.loadTracks(withMediaType: .video).first!
         let filmReader = try AVAssetReader(asset: film)
@@ -262,6 +283,11 @@ import simd
         }
         for name in ["scan.heic", "scan.jpg", "negative.jpg", "linear.jpg", "recipe.json", "report.json"] {
             guard FileManager.default.fileExists(atPath: run.appending(path: name).path) else { throw FilmError.message("Missing \(name).") }
+        }
+        let identities = try await film.load(.metadata)
+        guard let development = AVMetadataItem.metadataItems(from: identities, filteredByIdentifier: ExportIdentity.movieKey).first,
+              try await development.load(.stringValue) == report.id.uuidString else {
+            throw FilmError.message("The developed film doesn't carry its development's identity.")
         }
         guard let originalAudio = try await asset.loadTracks(withMediaType: .audio).first,
               let developedAudio = try await film.loadTracks(withMediaType: .audio).first else {
@@ -319,6 +345,40 @@ import simd
             throw FilmError.message("Video denoising did not preserve extent, bypass, or reduce chromatic noise.")
         }
         print("Video noise residual", residual(off), "→", residual(cleaned))
+    }
+
+    /// Zooming keeps the film's size, magnifies about the center and never shows an empty edge.
+    private static func checkZoom() throws {
+        var recipe = VideoRecipe(width: 256, height: 144, sensorWidth: 512, sensorHeight: 384, bayerPattern: 3, blackLevel: 16,
+                                 whiteLevel: 4095, whiteBalanceRed: 1, whiteBalanceBlue: 1, whiteBalanceCCT: nil, colorMatrix: nil,
+                                 gainFactor: 1, rotation: 0, frameRate: 24)
+        guard recipe.zoom(at: 1, initial: 1.5) == 1.5, recipe.widestZoom(initial: 1.5) == 1.5 else { throw FilmError.message("A steady zoom changed.") }
+        recipe.zooms = [.init(time: 0.5, factor: 1.2), .init(time: 1, factor: 2)]
+        guard recipe.zoom(at: 0.2, initial: 1.5) == 1.5, recipe.zoom(at: 0.5, initial: 1.5) == 1.2, recipe.zoom(at: 0.9, initial: 1.5) == 1.2,
+              recipe.zoom(at: 3, initial: 1.5) == 2, recipe.widestZoom(initial: 1.5) == 1.2 else { throw FilmError.message("Recorded zoom is misread.") }
+        var factor = 1.0, steps = 0
+        while factor != 3, steps < 100 { let next = VideoZoom.step(from: factor, toward: 3); guard next > factor else { break }; factor = next; steps += 1 }
+        guard factor == 3, steps > 5, steps < 24 else { throw FilmError.message("Zoom steps don't settle.") }
+
+        let extent = CGRect(x: 0, y: 0, width: 400, height: 224)
+        let mark = CIImage(color: .white).cropped(to: CGRect(x: 248, y: 110, width: 4, height: 4))
+        let scene = mark.composited(over: CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2)).cropped(to: extent))
+        let context = CIContext()
+        let shake = VideoStabilization.smooth(path: (0..<48).map { VideoPose(x: $0 % 2 == 0 ? 5 : -5, y: 3, angle: 0.01) }, times: (0..<48).map { Double($0) / 24 },
+                                              sections: Array(repeating: 0, count: 48), size: extent.size, gyroFrames: 0, imageFrames: 47)
+        for (closer, plan) in [(1.0, nil), (2.0, nil), (1.0, shake), (2.5, shake)] as [(Double, VideoStabilization?)] {
+            let image = VideoStabilization.reframe(scene, closer: closer, stabilization: plan, at: 20, maxLongSide: 200)
+            guard image.extent == CGRect(x: 0, y: 0, width: 200, height: 112) else { throw FilmError.message("Zoom changed the film's size.") }
+            var pixels = [UInt8](repeating: 0, count: 200 * 112 * 4)
+            pixels.withUnsafeMutableBytes { context.render(image, toBitmap: $0.baseAddress!, rowBytes: 800, bounds: image.extent, format: .RGBA8, colorSpace: SceneDecoder.display) }
+            guard stride(from: 3, to: pixels.count, by: 4).allSatisfy({ pixels[$0] == 255 }) else { throw FilmError.message("Zoom exposed an empty edge.") }
+            if plan == nil {
+                let bright = (0..<200 * 112).filter { pixels[$0 * 4] > 180 }
+                let x = Double(bright.map { $0 % 200 }.reduce(0, +)) / Double(max(1, bright.count)) + 0.5
+                guard !bright.isEmpty, abs(x - (100 + 25 * closer)) < 1 else { throw FilmError.message("Zoom is not centered: \(x).") }
+            }
+        }
+        print("zoom: steady size, centered magnification, full coverage, settles in", steps, "frames")
     }
 
     private static func checkStabilization() throws {
