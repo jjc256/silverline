@@ -1,12 +1,10 @@
-import CryptoKit
 @preconcurrency import Photos
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Uses the Photos library (and any cloud backup of it, such as Google Photos)
-/// as storage for originals and developments, so they can leave the iPhone's
-/// Silverline library. Nothing is removed until its copy in Photos is confirmed.
+/// Saves copies of originals and developments to Photos, and imports from it. These
+/// copies are for the person using the app; backups and freeing space never rely on them.
 @MainActor enum PhotosArchive {
     // MARK: Saving
 
@@ -58,61 +56,6 @@ import UniformTypeIdentifiers
         library.photosCheckProgress = nil
         library.notice = failed.isEmpty ? "Saved \(saved) developments to Photos."
             : "Saved \(saved) of \(pending.count) developments to Photos. \(failed[0])"
-    }
-
-    // MARK: Freeing space
-
-    /// Removes local originals whose copy in Photos matches byte for byte.
-    static func removeOriginals(_ frames: [Frame], library: Library) async {
-        let candidates = frames.filter { $0.originalCanBeArchived && $0.originalAvailable && $0.originalSavedToPhotos }
-        guard !candidates.isEmpty else { return }
-        guard await access(.readWrite) else {
-            library.notice = "Allow Silverline to read your Photos library in iPhone Settings so it can confirm each original before removing it."
-            return
-        }
-        var removed = 0, freed: Int64 = 0, unverified = 0
-        for (index, frame) in candidates.enumerated() {
-            library.photosCheckProgress = "Checking originals in Photos · \(index + 1) of \(candidates.count)"
-            let url = frame.original(in: library.directory)
-            guard let id = frame.originalAssetID, let resource = resource(assetID: id, for: frame.input) else {
-                unverified += 1
-                continue
-            }
-            do {
-                let local = try digestFile(url)
-                let remote = try await digestResource(resource)
-                guard local == remote else {
-                    unverified += 1
-                    continue
-                }
-                let bytes = library.originalBytes(frame)
-                try library.archiveOriginal(frame: frame.id)
-                removed += 1
-                freed += bytes
-            } catch { unverified += 1 }
-        }
-        library.photosCheckProgress = nil
-        var message = "Removed \(removed) originals from this iPhone, freeing \(format(freed)). They stay in Photos."
-        if unverified > 0 {
-            message += " \(unverified) couldn't be confirmed in Photos and were kept."
-        }
-        library.notice = message
-    }
-
-    /// Replaces developments already saved to Photos with thumbnails.
-    static func removeDevelopments(_ frames: [Frame], library: Library) {
-        var removed = 0, freed: Int64 = 0, failed = 0
-        for frame in frames where frame.savedToPhotos && !frame.scanArchived {
-            let bytes = library.developmentBytes(frame)
-            do {
-                try library.archiveDevelopment(frame: frame.id)
-                removed += 1
-                freed += bytes
-            } catch { failed += 1 }
-        }
-        var message = "Removed \(removed) developments from this iPhone, freeing \(format(freed)). The scans stay in Photos."
-        if failed > 0 { message += " \(failed) are developing and were kept." }
-        library.notice = message
     }
 
     // MARK: Restoring and importing
@@ -238,107 +181,78 @@ import UniformTypeIdentifiers
         return file
     }
 
-    nonisolated private static func digestFile(_ url: URL) throws -> Data {
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        var digest = SHA256()
-        while let chunk = try file.read(upToCount: 1_048_576), !chunk.isEmpty { digest.update(data: chunk) }
-        return Data(digest.finalize())
-    }
-
-    nonisolated private static func digestResource(_ resource: PHAssetResource) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let options = PHAssetResourceRequestOptions()
-            options.isNetworkAccessAllowed = true
-            let digest = Digest()
-            PHAssetResourceManager.default().requestData(for: resource, options: options) { data in
-                digest.update(data)
-            } completionHandler: { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume(returning: digest.finish()) }
-            }
-        }
-    }
-
     private final class AssetIdentifier: @unchecked Sendable {
         var value: String?
     }
-
-    private final class Digest: @unchecked Sendable {
-        private let lock = NSLock()
-        private var digest = SHA256()
-        func update(_ data: Data) { lock.lock(); digest.update(data: data); lock.unlock() }
-        func finish() -> Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return Data(digest.finalize())
-        }
-    }
 }
 
-/// Summarizes what can move to Photos and frees space in two steps:
-/// save copies to Photos, then remove the local files.
+/// Removes files from the iPhone that Google Drive has a verified copy of. Copies saved
+/// to Photos are a personal extra and never decide what can be removed.
 struct FreeSpaceView: View {
     let library: Library
+    @Environment(DriveSync.self) private var sync
     @Environment(\.dismiss) private var dismiss
     @State private var summary = Summary()
-    @State private var confirming: Removal?
+    @State private var confirming: DriveSync.Freeable?
+    @State private var working = false
 
-    private enum Removal: Identifiable {
-        case originals, developments
-        var id: Self { self }
+    private struct Group {
+        var frames: [UUID] = []
+        var bytes: Int64 = 0
+        mutating func add(_ frame: Frame, _ size: Int64) { frames.append(frame.id); bytes += size }
     }
 
     private struct Summary {
-        var unsavedOriginals: [Frame] = []
-        var savedOriginals: [Frame] = []
-        var savedOriginalBytes: Int64 = 0
-        var unsavedOriginalBytes: Int64 = 0
-        var unsavedDevelopments: [Frame] = []
-        var savedDevelopments: [Frame] = []
-        var savedDevelopmentBytes: Int64 = 0
-        var unsavedDevelopmentBytes: Int64 = 0
+        var developments = Group(), waitingDevelopments = Group()
+        var originals = Group(), waitingOriginals = Group()
+        var unsavedDevelopments: [Frame] = [], unsavedOriginals: [Frame] = []
         var unsupported = 0
     }
 
-    private var busy: Bool { library.photosCheckProgress != nil }
+    private var busy: Bool { working || library.photosCheckProgress != nil }
 
     var body: some View {
         NavigationStack {
             List {
-                if let progress = library.photosCheckProgress {
+                if working || library.photosCheckProgress != nil {
                     HStack {
                         ProgressView()
-                        Text(progress)
+                        Text(library.photosCheckProgress ?? "Checking Google Drive backups…")
                     }
                 }
+                if !sync.signedIn {
+                    Text("Sign in to Google Drive from the Light Table menu first. Silverline only removes files that are backed up there.")
+                }
                 Section {
-                    row("Developments saved to Photos", summary.savedDevelopments.count, summary.savedDevelopmentBytes)
-                    Button("Remove from iPhone (\(PhotosArchive.format(summary.savedDevelopmentBytes)))", role: .destructive) {
-                        confirming = .developments
-                    }
-                    .disabled(busy || summary.savedDevelopments.isEmpty)
-                    row("Not saved yet", summary.unsavedDevelopments.count, summary.unsavedDevelopmentBytes)
-                    Button("Save \(summary.unsavedDevelopments.count) to Photos") {
+                    row("Backed up to Google Drive", summary.developments)
+                    Button("Remove from iPhone (\(PhotosArchive.format(summary.developments.bytes)))", role: .destructive) { confirming = .developments }
+                        .disabled(busy || summary.developments.frames.isEmpty)
+                    row("Not backed up yet", summary.waitingDevelopments)
+                } header: {
+                    Text("Developed scans and films")
+                } footer: {
+                    Text("A removed development keeps a thumbnail, its stock and settings. The full files stay in Google Drive and can be downloaded from the frame.")
+                }
+                Section {
+                    row("Backed up to Google Drive", summary.originals)
+                    Button("Remove from iPhone (\(PhotosArchive.format(summary.originals.bytes)))", role: .destructive) { confirming = .originals }
+                        .disabled(busy || summary.originals.frames.isEmpty)
+                    row("Not backed up yet", summary.waitingOriginals)
+                } header: {
+                    Text("RAW and HEIC originals")
+                } footer: {
+                    Text("Each original is compared with its Google Drive checksum before it is removed. Download it from the frame to develop again."
+                         + (summary.unsupported > 0 ? " \(summary.unsupported) HDR brackets, multiple exposures and videos have several files. Use Remove download on those frames instead." : ""))
+                }
+                Section {
+                    Button("Save \(summary.unsavedDevelopments.count) developments to Photos") {
                         Task {
                             await PhotosArchive.saveDevelopments(summary.unsavedDevelopments, library: library)
                             refresh()
                         }
                     }
                     .disabled(busy || summary.unsavedDevelopments.isEmpty)
-                } header: {
-                    Text("Developed scans and films")
-                } footer: {
-                    Text("A removed development keeps a thumbnail, its stock and settings. Redevelop to bring back the full files.")
-                }
-                Section {
-                    row("Originals saved to Photos", summary.savedOriginals.count, summary.savedOriginalBytes)
-                    Button("Remove from iPhone (\(PhotosArchive.format(summary.savedOriginalBytes)))", role: .destructive) {
-                        confirming = .originals
-                    }
-                    .disabled(busy || summary.savedOriginals.isEmpty)
-                    row("Not saved yet", summary.unsavedOriginals.count, summary.unsavedOriginalBytes)
-                    Button("Save \(summary.unsavedOriginals.count) to Photos") {
+                    Button("Save \(summary.unsavedOriginals.count) originals to Photos") {
                         Task {
                             await PhotosArchive.saveOriginals(summary.unsavedOriginals, library: library)
                             refresh()
@@ -346,10 +260,9 @@ struct FreeSpaceView: View {
                     }
                     .disabled(busy || summary.unsavedOriginals.isEmpty)
                 } header: {
-                    Text("RAW and HEIC originals")
+                    Text("Your copies in Photos")
                 } footer: {
-                    Text("Each original is compared byte for byte with its copy in Photos before it is removed. Restore it from the frame to develop again."
-                         + (summary.unsupported > 0 ? " \(summary.unsupported) HDR brackets, multiple exposures and videos need files Photos can't keep, so they stay here." : ""))
+                    Text("Optional. Saving to Photos doesn't affect backups or what can be removed.")
                 }
             }
             .navigationTitle("Free up space")
@@ -359,45 +272,38 @@ struct FreeSpaceView: View {
             }
         }
         .onAppear(perform: refresh)
+        .onChange(of: sync.states) { refresh() }
         .interactiveDismissDisabled(busy)
         .confirmationDialog(confirming == .originals ? "Remove originals from this iPhone?" : "Remove developments from this iPhone?",
                             isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-                            titleVisibility: .visible, presenting: confirming) { removal in
+                            titleVisibility: .visible, presenting: confirming) { kind in
             Button("Remove", role: .destructive) {
-                switch removal {
-                case .developments:
-                    PhotosArchive.removeDevelopments(summary.savedDevelopments, library: library)
+                let ids = kind == .originals ? summary.originals.frames : summary.developments.frames
+                working = true
+                Task {
+                    await sync.free(kind, frames: ids)
+                    working = false
                     refresh()
-                case .originals:
-                    Task {
-                        await PhotosArchive.removeOriginals(summary.savedOriginals, library: library)
-                        refresh()
-                    }
                 }
             }
-        } message: { removal in
-            Text(removal == .originals
-                 ? "Silverline checks each copy in Photos first. Keep these photos in Photos (or your cloud backup) to develop them again."
-                 : "The full scans stay in Photos. Silverline keeps thumbnails and can redevelop from the originals.")
+        } message: { _ in
+            Text("Silverline checks each copy in Google Drive first. Nothing is deleted from Google Drive.")
         }
     }
 
-    private func row(_ title: String, _ count: Int, _ bytes: Int64) -> some View {
-        LabeledContent(title, value: "\(count) · \(PhotosArchive.format(bytes))")
+    private func row(_ title: String, _ group: Group) -> some View {
+        LabeledContent(title, value: "\(group.frames.count) · \(PhotosArchive.format(group.bytes))")
     }
 
     private func refresh() {
         var next = Summary()
+        let backups = sync.cloud?.latest ?? [:]
         for frame in library.frames where library.active != frame.id && frame.state != .developing && frame.state != .queued && !frame.driveOnly {
+            let header = sync.state(frame.id) == .synced ? backups[frame.id]?.header : nil
             if frame.finishedID != nil && !frame.scanArchived {
                 let bytes = library.developmentBytes(frame)
-                if frame.savedToPhotos {
-                    next.savedDevelopments.append(frame)
-                    next.savedDevelopmentBytes += bytes
-                } else {
-                    next.unsavedDevelopments.append(frame)
-                    next.unsavedDevelopmentBytes += bytes
-                }
+                if header?.scanIncluded == true { next.developments.add(frame, bytes) } else { next.waitingDevelopments.add(frame, bytes) }
+                if !frame.savedToPhotos { next.unsavedDevelopments.append(frame) }
             }
             guard frame.originalAvailable else { continue }
             guard frame.originalCanBeArchived else {
@@ -405,13 +311,8 @@ struct FreeSpaceView: View {
                 continue
             }
             let bytes = library.originalBytes(frame)
-            if frame.originalSavedToPhotos {
-                next.savedOriginals.append(frame)
-                next.savedOriginalBytes += bytes
-            } else {
-                next.unsavedOriginals.append(frame)
-                next.unsavedOriginalBytes += bytes
-            }
+            if header?.originalIncluded == true { next.originals.add(frame, bytes) } else { next.waitingOriginals.add(frame, bytes) }
+            if !frame.originalSavedToPhotos { next.unsavedOriginals.append(frame) }
         }
         summary = next
     }

@@ -84,6 +84,51 @@ import simd
         recipe.duration = Double(written) / 24
         try recipe.write(beside: movie)
 
+        // The viewfinder image shows scene color through the sRGB curve, not the log recording.
+        let finder = BayerPreview()
+        guard let shown = finder.buffer(for: recipe) else { throw FilmError.message("No viewfinder buffer.") }
+        try raw.withUnsafeBytes { bytes in
+            try encoder.encode(raw: bytes.baseAddress!, rowBytes: rowBytes, rows: sensorHeight, recipe: recipe, into: nil, preview: shown)
+        }
+        CVPixelBufferLockBaseAddress(shown, .readOnly)
+        let shownWidth = CVPixelBufferGetWidth(shown), shownRow = CVPixelBufferGetBytesPerRow(shown)
+        let shownBytes = CVPixelBufferGetBaseAddress(shown)!.assumingMemoryBound(to: UInt8.self)
+        var worst: Float = 0
+        for x in stride(from: 10, to: shownWidth - 2, by: 3) {
+            for y in [12, CVPixelBufferGetHeight(shown) * 3 / 4] {
+                let value = (expected(x * 2, y * 2) + expected(x * 2 + 1, y * 2)) / 2
+                for (channel, light) in [(2, value.x), (1, value.y), (0, value.z)] {
+                    let soft = light > 0.5 ? 0.5 + 0.5 * (1 - exp(-2 * (light - 0.5))) : light
+                    let code = soft > 0.0031308 ? 1.055 * pow(soft, 1 / 2.4) - 0.055 : 12.92 * soft
+                    worst = max(worst, abs(Float(shownBytes[y * shownRow + x * 4 + channel]) / 255 - code))
+                }
+            }
+        }
+        let marker = (0..<3).map { shownBytes[2 * shownRow + 2 * 4 + $0] }
+        CVPixelBufferUnlockBaseAddress(shown, .readOnly)
+        print("viewfinder error", worst, "clipped marker", marker)
+        guard worst < 0.02, marker.min()! > 200, marker.max()! - marker.min()! < 6 else {
+            throw FilmError.message("The viewfinder image is wrong.")
+        }
+
+        // A burst faster than the encoder starts must not lose frames.
+        let burstMovie = folder.appending(path: "Burst.mov")
+        let burst = try BayerVideoWriter(url: burstMovie, width: size.width, height: size.height, audioSettings: nil)
+        try burst.prepare()
+        for index in 0..<BayerVideoWriter.videoBacklog {
+            let accepted = try raw.withUnsafeBytes { bytes in
+                try burst.appendVideo(at: CMTime(value: CMTimeValue(index), timescale: 24)) { buffer in
+                    try encoder.encode(raw: bytes.baseAddress!, rowBytes: rowBytes, rows: sensorHeight, recipe: recipe, into: buffer)
+                }
+            }
+            guard accepted else { throw FilmError.message("Frame \(index) of a burst was dropped.") }
+        }
+        try await burst.finish()
+        guard burst.frames == BayerVideoWriter.videoBacklog, burst.unwrittenFrames == 0,
+              burst.lastTime == CMTime(value: CMTimeValue(BayerVideoWriter.videoBacklog - 1), timescale: 24) else {
+            throw FilmError.message("The burst lost frames: \(burst.frames) written.")
+        }
+
         // Decode the first frame and compare.
         let asset = AVURLAsset(url: movie)
         let track = try await asset.loadTracks(withMediaType: .video).first!
@@ -134,6 +179,35 @@ import simd
         print("rotated size", tw, th, "marker at", brightest % tw, brightest / tw)
         guard tw == size.height, th == size.width, brightest % tw > tw - 14, brightest / tw < 14 else {
             throw FilmError.message("Rotation does not place the frame upright.")
+        }
+
+        // Selfie: an upright sensor keeps its long side, and the developed frame is mirrored.
+        let tall = VideoRecipe.encodedSize(sensorWidth: 3024, sensorHeight: 4224)
+        let wide = VideoRecipe.encodedSize(sensorWidth: 4224, sensorHeight: 3024)
+        guard tall == (1188, 2112), wide == (2112, 1188) else { throw FilmError.message("Encoded size does not follow the sensor.") }
+        for (turn, corner) in [(0.0, "top right"), (90.0, "top left")] {
+            var selfie = recipe
+            selfie.rotation = turn
+            selfie.mirrored = true
+            let image = try LogVideoDecoder.scene(buffer, recipe: selfie, zoom: 1, maxLongSide: 4096)
+            let w = Int(image.extent.width), h = Int(image.extent.height)
+            var pixels = [SIMD4<Float>](repeating: .zero, count: w * h)
+            pixels.withUnsafeMutableBytes {
+                context.render(image, toBitmap: $0.baseAddress!, rowBytes: w * 16, bounds: image.extent, format: .RGBAf, colorSpace: SceneDecoder.linear)
+            }
+            let at = pixels.indices.max { pixels[$0].y < pixels[$1].y }!
+            print("mirrored, turned", turn, "size", w, h, "marker at", at % w, at / w, "expected", corner)
+            guard at / w < 14, corner == "top right" ? at % w > w - 14 : at % w < 14 else { throw FilmError.message("Selfie video is not mirrored upright.") }
+        }
+        // Yawing the phone left moves the scene right for the rear camera and, mirrored, left for the selfie camera.
+        var held = recipe
+        held.rotation = 90
+        held.motion = VideoGyroTrack(horizontalFieldOfView: 70, samples: (0...30).map { .init(time: Double($0) / 100, x: 0, y: 0.4, z: 0) })
+        let rearPose = held.motion?.alignment(from: 0.05, to: 0.1, recipe: held, zoom: 1, size: CGSize(width: 108, height: 192))
+        (held.sensorWidth, held.sensorHeight, held.rotation, held.mirrored) = (sensorHeight, sensorWidth, 0, true)
+        let selfiePose = held.motion?.alignment(from: 0.05, to: 0.1, recipe: held, zoom: 1, size: CGSize(width: 108, height: 192))
+        guard let rearPose, let selfiePose, rearPose.x < 0, abs(selfiePose.x + rearPose.x) < 1e-6, abs(selfiePose.y) < 1e-6 else {
+            throw FilmError.message("Selfie motion does not follow the phone.")
         }
 
         // Develop the complete clip, including its final audio samples.

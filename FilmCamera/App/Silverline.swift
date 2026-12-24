@@ -480,7 +480,7 @@ private struct Workbench: View {
             ZStack {
                 Color.black
                 if camera.input != nil {
-                    Finder(hardware: camera.hardware, lensID: camera.selected,
+                    Finder(hardware: camera.hardware, lensID: camera.selected, video: camera.mode == .video,
                            captureEnabled: (camera.canCapture || camera.recording) && !camera.busy && !recordingTransition && !showingManual,
                            zoom: camera.zoom, cropFactor: camera.cropFactor,
                            zoomMinimum: camera.minimumZoom, zoomMaximum: camera.maximumZoom,
@@ -509,7 +509,7 @@ private struct Workbench: View {
             if camera.input != nil {
                 HStack(alignment: .center) {
                     if camera.mode == .video {
-                        Text(camera.recording ? "Exposure and white balance locked" : "1080p class · 24 fps · 10-bit log")
+                        Text(camera.recording ? "Exposure and white balance locked" : camera.preparingVideo ? "Preparing video…" : "1080p class · 24 fps · 10-bit log")
                             .font(.caption2).foregroundStyle(.secondary)
                     } else {
                     VStack(alignment: .leading, spacing: 4) {
@@ -643,18 +643,18 @@ private struct Workbench: View {
                         Circle().strokeBorder(paper, lineWidth: 2).frame(width: 66, height: 66)
                         if camera.mode == .video {
                             RoundedRectangle(cornerRadius: camera.recording ? 6 : 27)
-                                .fill(Color.red)
+                                .fill(camera.recording || camera.videoAvailableNow ? Color.red : Color.gray.opacity(0.5))
                                 .frame(width: camera.recording ? 28 : 54, height: camera.recording ? 28 : 54)
                                 .animation(.easeInOut(duration: 0.18), value: camera.recording)
                         } else {
                             Circle().fill(paper).frame(width: 54, height: 54)
                         }
-                        if camera.busy { ProgressView().tint(camera.mode == .video ? paper : ink) }
+                        if camera.busy || camera.preparingVideo { ProgressView().tint(camera.mode == .video ? paper : ink) }
                     }
                 }
                 .buttonStyle(.plain)
                 .disabled(!(camera.canCapture || camera.recording) || camera.busy || recordingTransition)
-                .accessibilityLabel(camera.mode == .video ? (camera.recording ? "Stop recording" : "Start recording")
+                .accessibilityLabel(camera.mode == .video ? (camera.recording ? "Stop recording" : camera.preparingVideo ? "Preparing video" : "Start recording")
                                     : !manual && camera.bracket > 0 ? "Take one HDR photo" : "Take photo")
                 Group {
                     if let lens = alternateCamera {
@@ -662,7 +662,7 @@ private struct Workbench: View {
                             Image(systemName: "camera.rotate").font(.title2)
                         }
                         .accessibilityLabel(lens.front ? "Switch to selfie camera" : "Switch to rear camera")
-                        .disabled(camera.busy || camera.recording || camera.mode == .video)
+                        .disabled(camera.busy || camera.recording || recordingTransition)
                     } else {
                         Text("\(library.frames.count) saved").font(.caption)
                     }
@@ -968,6 +968,7 @@ private final class ZoomDial: UIView {
 private struct Finder: UIViewRepresentable {
     let hardware: CameraHardware
     let lensID: String
+    let video: Bool
     let captureEnabled: Bool
     let zoom: CGFloat
     let cropFactor: CGFloat
@@ -991,6 +992,9 @@ private struct Finder: UIViewRepresentable {
         surface.layer.addSublayer(surface.preview)
         surface.preview.session = hardware.session
         surface.preview.videoGravity = .resizeAspectFill
+        // Drawn over the system preview, which still converts taps to sensor points.
+        surface.graded = hardware.bayerPreview.layer
+        surface.layer.addSublayer(hardware.bayerPreview.layer)
         let gestures = [UITapGestureRecognizer(target: surface, action: #selector(Surface.tap(_:))),
                         UIPinchGestureRecognizer(target: surface, action: #selector(Surface.pinch(_:))),
                         UILongPressGestureRecognizer(target: surface, action: #selector(Surface.lock(_:)))] as [UIGestureRecognizer]
@@ -1007,6 +1011,7 @@ private struct Finder: UIViewRepresentable {
         uiView.changeZoom = changeZoom
         uiView.zoom = zoom
         uiView.cropFactor = cropFactor
+        uiView.graded?.isHidden = !video
         uiView.zoomControls.change = changeZoom
         uiView.zoomControls.update(zoom: zoom, minimum: zoomMinimum, maximum: zoomMaximum,
                                    stops: zoomDetents, enabled: zoomEnabled)
@@ -1019,6 +1024,7 @@ private struct Finder: UIViewRepresentable {
 
     final class Surface: UIView, UIGestureRecognizerDelegate {
         let preview = AVCaptureVideoPreviewLayer()
+        var graded: AVSampleBufferDisplayLayer?
         fileprivate let zoomControls = ZoomOverlay()
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -1046,6 +1052,7 @@ private struct Finder: UIViewRepresentable {
         private func applyPreviewRotation() {
             guard let rotation, let connection = preview.connection else { return }
             let angle = rotation.videoRotationAngleForHorizonLevelPreview
+            layoutGraded(angle: angle)
             if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
                 connection.videoRotationAngle = angle
             }
@@ -1053,6 +1060,22 @@ private struct Finder: UIViewRepresentable {
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = rotation.device?.position == .front
             }
+        }
+
+        /// Bayer frames arrive in sensor orientation, so the layer itself turns upright.
+        private func layoutGraded(angle: CGFloat) {
+            guard let graded else { return }
+            let frame = preview.frame
+            let sideways = Int((angle / 90).rounded()) % 2 != 0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            graded.setAffineTransform(.identity)
+            graded.bounds = CGRect(x: 0, y: 0, width: sideways ? frame.height : frame.width, height: sideways ? frame.width : frame.height)
+            graded.position = CGPoint(x: frame.midX, y: frame.midY)
+            let mirrored = rotation?.device?.position == .front
+            graded.setAffineTransform(CGAffineTransform(rotationAngle: angle * .pi / 180)
+                .concatenating(.init(scaleX: mirrored ? -1 : 1, y: 1)))
+            CATransaction.commit()
         }
         var shutter: (() -> Void)?
         var meter: ((CGPoint) -> Void)?
@@ -1391,11 +1414,11 @@ private struct LightTable: View {
             }
             Text(frame.state.rawValue).foregroundStyle(.secondary)
             if frame.savedToPhotos {
-                Label(frame.scanArchived ? "Scan in Photos" : "Saved to Photos", systemImage: "checkmark.circle.fill")
+                Label("Saved to Photos", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(amber)
             }
             if !frame.originalAvailable && !frame.driveOnly {
-                Label(frame.originalMissing == true ? "Original unavailable" : "Original in Photos", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
+                Label(frame.originalMissing == true ? "Original unavailable" : "Original removed from iPhone", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
             }
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
@@ -1765,6 +1788,9 @@ private struct FrameView: View {
         if frame.originalMissing == true {
             Button("Choose recovered original", systemImage: "arrow.down.circle") { choosingOriginal = true }
                 .disabled(library.photosCheckProgress != nil)
+        } else if !frame.originalAvailable && sync.canDownloadFreed(frame) {
+            Button("Download original from Google Drive", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
+                .disabled(sync.state(id) == .downloading)
         } else if !frame.originalAvailable {
             Button("Restore original from Photos", systemImage: "arrow.down.circle") { restoreOriginal(frame) }
                 .disabled(library.photosCheckProgress != nil)
@@ -1822,10 +1848,19 @@ private struct FrameView: View {
                 .frame(minHeight: 180, maxHeight: 420)
                 .frame(maxWidth: .infinity)
                 .background(.black)
-            Label("The full \(frame.input == .video ? "film" : "scan") is in Photos. Redevelop to bring it back here.",
-                  systemImage: "checkmark.circle")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            if sync.state(id) == .downloading {
+                HStack { ProgressView(); Text("Downloading from Google Drive…") }
+            } else if sync.canDownloadFreed(frame) {
+                Label("The full \(frame.input == .video ? "film" : "scan") is in Google Drive.", systemImage: "icloud")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Download", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
+                    .buttonStyle(.bordered)
+            } else {
+                Label("Only a thumbnail is on this iPhone. Redevelop to make the full \(frame.input == .video ? "film" : "scan") again.", systemImage: "photo")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
             developmentAction(frame)
         }
     }
@@ -2058,7 +2093,7 @@ private struct FrameView: View {
             }
             Button("Cancel development") { library.cancelActive() }.buttonStyle(.bordered)
         } else if !frame.originalAvailable {
-            Text(frame.originalMissing == true ? "The saved scan was recovered from Photos. The original RAW is unavailable." : "The original is stored in Photos. Restore it to develop this frame again.")
+            Text(frame.originalMissing == true ? "The saved scan was recovered from Photos. The original RAW is unavailable." : "The original isn't on this iPhone. Download it to develop this frame again.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         } else if frame.state != .queued {
@@ -2448,6 +2483,7 @@ private struct Microscope: View {
             note("supportsVideo", camera.supportsVideo)
             guard camera.input == .video else { throw FilmError.message("Video mode did not start: \(camera.status)") }
             try await Task.sleep(for: .seconds(1.5))
+            while camera.preparingVideo { try await Task.sleep(for: .milliseconds(100)) }
             try await camera.startRecording(in: library.prepareRecordingDirectory())
             note("recording", "started")
             try await Task.sleep(for: .seconds(3))

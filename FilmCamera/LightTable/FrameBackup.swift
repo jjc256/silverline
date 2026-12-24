@@ -42,6 +42,8 @@ enum FrameBackup {
     struct Prepared: Sendable {
         let folder: URL
         let header: Header
+        /// The frame record to store, which can differ from the one on this iPhone.
+        let record: Data
     }
 
     static func encode<T: Encodable>(_ value: T) throws -> Data {
@@ -143,10 +145,8 @@ enum FrameBackup {
     /// them exactly, and the app hides the Microscope when they are absent.
     static let regenerated: Set<String> = ["exposure.bin", "dye.bin"]
 
-    static func prepare(frame: Frame, library: URL) throws -> Prepared {
-        let folder = frame.folder(in: library)
-        let manifest = try JSONDecoder().decode(Frame.self, from: Data(contentsOf: folder.appending(path: "frame.json")))
-        guard manifest.id == frame.id, manifest.state != .developing else { throw FilmError.message("Wait for the frame to finish developing.") }
+    /// The files of a frame that belong in its backup, with their paths in the backup.
+    private static func sources(_ manifest: Frame, folder: URL) throws -> [(URL, String)] {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         let keep = Set([manifest.finishedID, manifest.runID].compactMap { $0?.uuidString })
@@ -165,17 +165,89 @@ enum FrameBackup {
                 }
             }
         }
-        let entries = try sources.map { url, path -> Entry in
+        return sources
+    }
+
+    /// What a frame's backup should contain.
+    private struct Plan {
+        let folder: URL
+        /// The frame's record on this iPhone, and the one the backup keeps.
+        let local, manifest: Frame
+        let record: Data
+        /// Files to read here, other than the record.
+        let files: [(URL, String)]
+        /// Files removed only from this iPhone, kept from an earlier backup.
+        let carried: [Entry]
+    }
+
+    /// Free up space removes files from the iPhone, never from a backup. If an earlier
+    /// version still has a removed original or development, the plan carries those files
+    /// over and keeps the record as it was before the removal.
+    private static func plan(_ frame: Frame, library: URL, previous: [Header]) throws -> Plan {
+        let folder = frame.folder(in: library)
+        var record = try Data(contentsOf: folder.appending(path: "frame.json"))
+        let local = try JSONDecoder().decode(Frame.self, from: record)
+        guard local.id == frame.id, local.state != .developing else { throw FilmError.message("Wait for the frame to finish developing.") }
+        var files = try sources(local, folder: folder).filter { $0.1 != "frame.json" }
+        let versions = previous.filter { $0.frameID == local.id }
+        var development: [Entry] = [], original: [Entry] = []
+        if local.scanArchived, let run = local.finishedID {
+            let prefix = run.uuidString + "/"
+            let scan = prefix + (local.input == .video ? "film.mov" : "scan.heic")
+            if let version = versions.first(where: { $0.entries.contains { $0.path == scan } }) {
+                development = version.entries.filter { $0.path.hasPrefix(prefix) }
+                files.removeAll { $0.1.hasPrefix(prefix) }
+            }
+        }
+        if local.originalArchived == true {
+            let path = "Original.\(local.input.fileExtension)"
+            if let entry = versions.lazy.compactMap({ $0.entries.first { $0.path == path } }).first {
+                original = [entry]
+                files.removeAll { $0.1 == path }
+            }
+        }
+        var manifest = local
+        if !development.isEmpty || !original.isEmpty {
+            manifest = local.asBackedUp(development: !development.isEmpty, original: !original.isEmpty)
+            record = try encode(manifest)
+        }
+        return Plan(folder: folder, local: local, manifest: manifest, record: record, files: files, carried: development + original)
+    }
+
+    /// Whether a frame still has the files of its newest backup, without reading its photos.
+    /// Every change to a frame's files goes through its record, so an identical record with
+    /// the same files at the same sizes means the backup is current. Anything that removes
+    /// local files must still compare full hashes with `prepare`.
+    static func matches(_ frame: Frame, library: URL, versions: [Header]) -> Bool {
+        guard let header = versions.first, let plan = try? plan(frame, library: library, previous: versions),
+              plan.files.count + plan.carried.count + 1 == header.entries.count else { return false }
+        let known = Dictionary(header.entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        guard known["frame.json"]?.sha256 == digest(plan.record), plan.carried.allSatisfy({ known[$0.path] == $0 }) else { return false }
+        return plan.files.allSatisfy { url, path in
+            var file = url
+            file.removeAllCachedResourceValues()
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+            return known[path]?.bytes == Int64(size)
+        }
+    }
+
+    /// `previous` lists the frame's existing backups, newest first.
+    static func prepare(frame: Frame, library: URL, previous: [Header] = []) throws -> Prepared {
+        let plan = try plan(frame, library: library, previous: previous)
+        let manifest = plan.manifest
+        let read = try plan.files.map { url, path -> Entry in
             guard safePath(path) else { throw FilmError.message("Invalid backup file path.") }
             let (size, hash) = try digests.digest(url)
             return Entry(path: path, bytes: size, sha256: hash)
-        }.sorted { $0.path < $1.path }
+        }
+        let record = Entry(path: "frame.json", bytes: Int64(plan.record.count), sha256: digest(plan.record))
+        let entries = (read + plan.carried + [record]).sorted { $0.path < $1.path }
         try validateFiles(manifest, paths: Set(entries.map(\.path)))
         let header = Header(frameID: manifest.id, date: manifest.date, stock: manifest.displayedStock.name,
                             input: manifest.input, originalIncluded: manifest.originalAvailable,
                             scanIncluded: manifest.finishedID.map { id in entries.contains { $0.path == "\(id.uuidString)/scan.heic" || $0.path == "\(id.uuidString)/film.mov" } } ?? false,
-                            thumbnail: thumbnail(manifest, folder: folder), entries: entries)
-        return Prepared(folder: folder, header: header)
+                            thumbnail: thumbnail(plan.local, folder: plan.folder), entries: entries)
+        return Prepared(folder: plan.folder, header: header, record: plan.record)
     }
 
     static func validateFiles(_ frame: Frame, paths: Set<String>) throws {

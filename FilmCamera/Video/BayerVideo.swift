@@ -18,7 +18,7 @@ enum VideoLog {
     static let clip: Float = 0.98
     static let frameRate = 24.0
     static let bitRate = 60_000_000
-    /// The encoded stream is 16:9.
+    /// The encoded stream is 16:9, along the sensor's long side.
     static let aspect = 16.0 / 9.0
     static let fileType = AVFileType.mov
     static let pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
@@ -51,9 +51,13 @@ struct VideoRecipe: Codable, Sendable {
     var gainFactor: Float
     /// Clockwise rotation in degrees that displays the frame upright.
     var rotation: Double
+    /// True for the front camera, whose upright image is flipped left to right like a mirror.
+    var mirrored: Bool?
     var frameRate: Double
     var frames = 0
     var droppedFrames = 0
+    /// When frames were lost and why, for diagnosis: "seconds reason".
+    var drops: [String]?
     var duration: Double = 0
     var hasAudio = false
     var droppedAudioSamples: Int?
@@ -96,8 +100,12 @@ struct VideoRecipe: Codable, Sendable {
         (((sensorWidth / 2 - width) / 2) * 2, ((sensorHeight / 2 - height) / 2) * 2)
     }
 
-    /// Chooses a 16:9 encoded size from a raw sensor size.
+    /// Chooses a 16:9 encoded size from a raw sensor size, or 9:16 for a sensor mounted upright.
     static func encodedSize(sensorWidth: Int, sensorHeight: Int) -> (width: Int, height: Int) {
+        if sensorHeight > sensorWidth {
+            let turned = encodedSize(sensorWidth: sensorHeight, sensorHeight: sensorWidth)
+            return (turned.height, turned.width)
+        }
         let binnedWidth = sensorWidth / 2, binnedHeight = sensorHeight / 2
         var width = binnedWidth & ~1
         var height = Int(Double(width) / VideoLog.aspect) & ~1
@@ -170,7 +178,7 @@ final class BayerBinningEncoder: @unchecked Sendable {
 
     private let device: any MTLDevice
     private let queue: any MTLCommandQueue
-    private let pipeline: any MTLComputePipelineState
+    private let pipeline, previewPipeline: any MTLComputePipelineState
     private let cache: CVMetalTextureCache
     private var staging: (any MTLBuffer)?
 
@@ -179,8 +187,9 @@ final class BayerBinningEncoder: @unchecked Sendable {
             throw FilmError.message("Metal is unavailable for video recording.")
         }
         let library = try device.makeLibrary(source: Self.source, options: nil)
-        guard let function = library.makeFunction(name: "binLog") else { throw FilmError.message("Missing video kernel.") }
+        guard let function = library.makeFunction(name: "binLog"), let preview = library.makeFunction(name: "previewFrame") else { throw FilmError.message("Missing video kernel.") }
         pipeline = try device.makeComputePipelineState(function: function)
+        previewPipeline = try device.makeComputePipelineState(function: preview)
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess, let cache else {
             throw FilmError.message("Could not create the video texture cache.")
@@ -193,24 +202,28 @@ final class BayerBinningEncoder: @unchecked Sendable {
     /// `raw` holds MIPI-style packed 12-bit samples: each 3 bytes hold two samples, as their
     /// high bytes followed by a byte of low nibbles (first sample in the low nibble). Verified
     /// on iPhone 17 Pro by comparing layouts against the black level and green-pair balance.
-    func encode(raw: UnsafeRawPointer, rowBytes: Int, rows: Int, recipe: VideoRecipe, into output: CVPixelBuffer) throws {
+    /// `output` receives the log recording; `preview` receives a display-ready sRGB image of the
+    /// same frame, in BGRA at any size with the recording's aspect ratio. Either can be omitted.
+    func encode(raw: UnsafeRawPointer, rowBytes: Int, rows: Int, recipe: VideoRecipe, into output: CVPixelBuffer?,
+                preview: CVPixelBuffer? = nil) throws {
+        guard output != nil || preview != nil else { return }
         let length = rowBytes * rows
         if staging == nil || staging!.length < length {
             staging = device.makeBuffer(length: length, options: .storageModeShared)
         }
         guard let staging else { throw FilmError.message("There is insufficient memory to record video.") }
         staging.contents().copyMemory(from: raw, byteCount: length)
-        let width = CVPixelBufferGetWidth(output), height = CVPixelBufferGetHeight(output)
-        func texture(_ plane: Int, _ format: MTLPixelFormat, _ w: Int, _ h: Int) throws -> any MTLTexture {
+        // The GPU uses these textures until the command completes below.
+        var mapped: [CVMetalTexture] = []
+        func texture(_ buffer: CVPixelBuffer, _ plane: Int, _ format: MTLPixelFormat, _ w: Int, _ h: Int) throws -> any MTLTexture {
             var result: CVMetalTexture?
-            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, output, nil, format, w, h, plane, &result) == kCVReturnSuccess,
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format, w, h, plane, &result) == kCVReturnSuccess,
                   let result, let texture = CVMetalTextureGetTexture(result) else {
                 throw FilmError.message("Could not map the video frame for encoding.")
             }
+            mapped.append(result)
             return texture
         }
-        let luma = try texture(0, .r16Unorm, width, height)
-        let chroma = try texture(1, .rg16Unorm, width / 2, height / 2)
         let origin = recipe.rawOrigin
         var parameters = Parameters(rowBytes: UInt32(rowBytes), originX: UInt32(origin.x), originY: UInt32(origin.y),
                                     pattern: UInt32(recipe.bayerPattern), black: recipe.blackLevel,
@@ -219,13 +232,32 @@ final class BayerBinningEncoder: @unchecked Sendable {
         guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
             throw FilmError.message("Could not encode a video frame.")
         }
-        encoder.setComputePipelineState(pipeline)
+        defer { withExtendedLifetime(mapped) {} }
         encoder.setBuffer(staging, offset: 0, index: 0)
         encoder.setBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 1)
-        encoder.setTexture(luma, index: 0)
-        encoder.setTexture(chroma, index: 1)
-        encoder.dispatchThreads(MTLSize(width: width / 2, height: height / 2, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
+        let group = MTLSize(width: 16, height: 8, depth: 1)
+        do {
+            if let output {
+                let width = CVPixelBufferGetWidth(output), height = CVPixelBufferGetHeight(output)
+                encoder.setComputePipelineState(pipeline)
+                encoder.setTexture(try texture(output, 0, .r16Unorm, width, height), index: 0)
+                encoder.setTexture(try texture(output, 1, .rg16Unorm, width / 2, height / 2), index: 1)
+                encoder.dispatchThreads(MTLSize(width: width / 2, height: height / 2, depth: 1), threadsPerThreadgroup: group)
+            }
+            if let preview {
+                let width = CVPixelBufferGetWidth(preview), height = CVPixelBufferGetHeight(preview)
+                var matrix = recipe.sceneMatrix
+                var size = SIMD2(UInt32(recipe.width), UInt32(recipe.height))
+                encoder.setComputePipelineState(previewPipeline)
+                encoder.setBytes(&matrix, length: MemoryLayout<simd_float3x3>.stride, index: 2)
+                encoder.setBytes(&size, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 3)
+                encoder.setTexture(try texture(preview, 0, .bgra8Unorm, width, height), index: 0)
+                encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: group)
+            }
+        } catch {
+            encoder.endEncoding()
+            throw error
+        }
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -249,6 +281,39 @@ final class BayerBinningEncoder: @unchecked Sendable {
     inline float encodeLog(float x, constant Parameters& p) {
         return clamp((log2(max(x, 0.0f) + p.floorValue) - p.logFloor) / p.span, 0.0f, 1.0f);
     }
+    // One white-balanced camera RGB value from the Bayer quad at an encoded pixel.
+    inline float3 quadRGB(device const uchar* raw, constant Parameters& p, uint2 o) {
+        uint rx = p.originX + o.x * 2, ry = p.originY + o.y * 2;
+        float4 q = (float4(sampleAt(raw, p.rowBytes, rx, ry), sampleAt(raw, p.rowBytes, rx + 1, ry),
+                           sampleAt(raw, p.rowBytes, rx, ry + 1), sampleAt(raw, p.rowBytes, rx + 1, ry + 1))
+                    - p.black) * p.scale;
+        float r, g, b;
+        switch (p.pattern) {
+            case 0: r = q.x; g = 0.5f * (q.y + q.z); b = q.w; break;
+            case 1: r = q.y; g = 0.5f * (q.x + q.w); b = q.z; break;
+            case 2: r = q.z; g = 0.5f * (q.x + q.w); b = q.y; break;
+            default: r = q.w; g = 0.5f * (q.y + q.z); b = q.x; break;
+        }
+        // A clipped photosite has no valid color ratio: render it as neutral.
+        if (max(max(q.x, q.y), max(q.z, q.w)) >= p.clip) return float3(max(r, max(g, b)));
+        return float3(r, g, b);
+    }
+    // Viewfinder image: scene-linear color, a soft highlight shoulder, then the sRGB curve.
+    kernel void previewFrame(device const uchar* raw [[buffer(0)]], constant Parameters& p [[buffer(1)]],
+                             constant float3x3& matrix [[buffer(2)]], constant uint2& size [[buffer(3)]],
+                             texture2d<float, access::write> image [[texture(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+        uint2 count = uint2(image.get_width(), image.get_height());
+        if (gid.x >= count.x || gid.y >= count.y) return;
+        uint2 start = gid * size / count;
+        float3 camera = 0;
+        for (uint j = 0; j < 2; ++j)
+            for (uint i = 0; i < 2; ++i) camera += quadRGB(raw, p, min(start + uint2(i, j), size - 1));
+        float3 light = max(matrix * (camera * 0.25f), 0.0f);
+        light = select(light, 0.5f + 0.5f * (1 - exp(-2 * (light - 0.5f))), light > 0.5f);
+        float3 shown = select(light * 12.92f, 1.055f * pow(light, float3(1.0f / 2.4f)) - 0.055f, light > 0.0031308f);
+        image.write(float4(clamp(shown, 0.0f, 1.0f), 1), gid);
+    }
     inline float quantize(float v) { return round(v * 1023.0f) * 64.0f / 65535.0f; }
     kernel void binLog(device const uchar* raw [[buffer(0)]], constant Parameters& p [[buffer(1)]],
                        texture2d<float, access::write> luma [[texture(0)]],
@@ -259,20 +324,7 @@ final class BayerBinningEncoder: @unchecked Sendable {
         for (uint j = 0; j < 2; ++j) {
             for (uint i = 0; i < 2; ++i) {
                 uint2 o = gid * 2 + uint2(i, j);
-                uint rx = p.originX + o.x * 2, ry = p.originY + o.y * 2;
-                float4 q = (float4(sampleAt(raw, p.rowBytes, rx, ry), sampleAt(raw, p.rowBytes, rx + 1, ry),
-                                   sampleAt(raw, p.rowBytes, rx, ry + 1), sampleAt(raw, p.rowBytes, rx + 1, ry + 1))
-                            - p.black) * p.scale;
-                float r, g, b;
-                switch (p.pattern) {
-                    case 0: r = q.x; g = 0.5f * (q.y + q.z); b = q.w; break;
-                    case 1: r = q.y; g = 0.5f * (q.x + q.w); b = q.z; break;
-                    case 2: r = q.z; g = 0.5f * (q.x + q.w); b = q.y; break;
-                    default: r = q.w; g = 0.5f * (q.y + q.z); b = q.x; break;
-                }
-                float3 rgb = float3(r, g, b);
-                // A clipped photosite has no valid color ratio: render it as neutral.
-                if (max(max(q.x, q.y), max(q.z, q.w)) >= p.clip) rgb = float3(max(rgb.r, max(rgb.g, rgb.b)));
+                float3 rgb = quadRGB(raw, p, o);
                 float3 code = float3(encodeLog(rgb.r, p), encodeLog(rgb.g, p), encodeLog(rgb.b, p));
                 float y = dot(code, float3(0.2126f, 0.7152f, 0.0722f));
                 luma.write(float4(quantize(y)), o);
@@ -283,6 +335,64 @@ final class BayerBinningEncoder: @unchecked Sendable {
         chroma.write(float4(quantize(cbcr.x), quantize(cbcr.y), 0, 0), gid);
     }
     """
+}
+
+/// Shows graded Bayer frames in the viewfinder. The system preview layer displays this
+/// format as a flat log image. Frames are enqueued from the video queue.
+final class BayerPreview: @unchecked Sendable {
+    let layer = AVSampleBufferDisplayLayer()
+    private let renderer: AVSampleBufferVideoRenderer
+    private var pool: CVPixelBufferPool?
+    private var size = (width: 0, height: 0)
+
+    init() {
+        renderer = layer.sampleBufferRenderer
+        layer.videoGravity = .resizeAspectFill
+    }
+
+    /// A half-size buffer to render the next frame into.
+    func buffer(for recipe: VideoRecipe) -> CVPixelBuffer? {
+        let width = recipe.width / 2, height = recipe.height / 2
+        if pool == nil || size != (width, height) {
+            pool = nil
+            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey as String: 3] as CFDictionary, [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ] as CFDictionary, &pool)
+            size = (width, height)
+        }
+        guard let pool else { return nil }
+        var result: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &result)
+        if let result {
+            CVBufferSetAttachment(result, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(result, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        }
+        return result
+    }
+
+    func show(_ buffer: CVPixelBuffer) {
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
+        guard let format else { return }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format,
+                                                 sampleTiming: &timing, sampleBufferOut: &sample)
+        guard let sample else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
+            attachments.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
+        }
+        // Returning from the background can leave the renderer needing a flush.
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush() }
+        renderer.enqueue(sample)
+    }
+
+    func clear() { renderer.flush(removingDisplayedImage: true, completionHandler: nil) }
 }
 
 /// Writes log-encoded frames to 10-bit HEVC with optional AAC audio.
@@ -334,37 +444,57 @@ final class BayerVideoWriter: @unchecked Sendable {
         }
     }
 
+    /// Encoded-size frames waiting for a briefly busy encoder: half a second, about 60 MB.
+    static let videoBacklog = 12
+    private var pendingVideo: [(buffer: CVPixelBuffer, time: CMTime)] = []
     private var pendingAudio: [CMSampleBuffer] = []
     private var audioSamples = 0
     private(set) var droppedAudioSamples = 0
     var hasAudio: Bool { audioSamples > 0 }
 
-    /// Returns false if the encoder could not accept the frame in time.
+    /// Starts the encoder ahead of the first frame. This can take several frame intervals.
+    func prepare() throws {
+        guard writer.status == .unknown else { return }
+        guard writer.startWriting() else {
+            throw writer.error ?? FilmError.message("The video file could not be started.")
+        }
+    }
+
+    /// Returns false if the encoder has fallen too far behind to keep the frame.
     @discardableResult
     func appendVideo(at time: CMTime, fill: (CVPixelBuffer) throws -> Void) throws -> Bool {
         if !started {
-            guard writer.startWriting() else {
-                throw writer.error ?? FilmError.message("The video file could not be started.")
-            }
+            try prepare()
             writer.startSession(atSourceTime: time)
             started = true
             firstTime = time
         }
         guard writer.status == .writing else { throw writer.error ?? FilmError.message("The video file stopped writing.") }
-        guard video.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return false }
+        try drainVideo()
+        guard pendingVideo.count < Self.videoBacklog, let pool = adaptor.pixelBufferPool else { return false }
         var buffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return false }
         CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         try fill(buffer)
-        guard adaptor.append(buffer, withPresentationTime: time) else {
-            throw writer.error ?? FilmError.message("A video frame could not be written.")
-        }
-        frames += 1
-        lastTime = time
+        pendingVideo.append((buffer, time))
+        try drainVideo()
         return true
     }
+
+    private func drainVideo() throws {
+        while let next = pendingVideo.first, video.isReadyForMoreMediaData {
+            guard adaptor.append(next.buffer, withPresentationTime: next.time) else {
+                throw writer.error ?? FilmError.message("A video frame could not be written.")
+            }
+            pendingVideo.removeFirst()
+            frames += 1
+            lastTime = next.time
+        }
+    }
+
+    private(set) var unwrittenFrames = 0
 
     func appendAudio(_ sample: CMSampleBuffer) {
         guard started, writer.status == .writing, audio != nil,
@@ -391,12 +521,19 @@ final class BayerVideoWriter: @unchecked Sendable {
             writer.cancelWriting()
             throw FilmError.message("No video frames were recorded.")
         }
-        video.markAsFinished()
-        let deadline = Date().addingTimeInterval(3)
-        while !pendingAudio.isEmpty, writer.status == .writing, Date() < deadline {
+        // Audio and video drain together: either input can wait for the other.
+        let deadline = Date().addingTimeInterval(5)
+        var videoFinished = false
+        while writer.status == .writing, Date() < deadline {
+            try drainVideo()
+            if pendingVideo.isEmpty, !videoFinished { video.markAsFinished(); videoFinished = true }
             drainAudio()
-            if !pendingAudio.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            if pendingVideo.isEmpty, pendingAudio.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(5))
         }
+        unwrittenFrames = pendingVideo.count
+        pendingVideo.removeAll()
+        if !videoFinished { video.markAsFinished() }
         droppedAudioSamples += pendingAudio.count
         pendingAudio.removeAll()
         audio?.markAsFinished()
@@ -479,6 +616,7 @@ enum LogVideoDecoder {
         default: .up
         }
         image = image.oriented(orientation)
+        if recipe.mirrored == true { image = image.oriented(.upMirrored) }
         image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         let factor = zoom.isFinite ? max(1, zoom) : 1
         let cropWidth = (image.extent.width / factor).rounded(.down), cropHeight = (image.extent.height / factor).rounded(.down)
@@ -547,16 +685,21 @@ struct VideoGyroTrack: Codable, Sendable {
         return result
     }
 
-    /// Project small rear-camera rotations into the upright image's pixel axes.
+    /// Project small camera rotations into the upright image's pixel axes.
     func alignment(from start: Double, to end: Double, recipe: VideoRecipe, zoom: Double, size: CGSize) -> VideoPose? {
         guard horizontalFieldOfView > 10, horizontalFieldOfView < 170,
               let angular = rotation(from: start, to: end) else { return nil }
-        let angle = (90 - (recipe.rotation / 90).rounded() * 90) * .pi / 180
+        // Rear sensors sit sideways in the phone; the front one is upright and faces the viewer.
+        let front = recipe.mirrored == true
+        let upright: Double = recipe.sensorHeight > recipe.sensorWidth ? 0 : 90
+        let angle = (upright - (recipe.rotation / 90).rounded() * 90) * .pi / 180
         let focal = max(size.width, size.height) * max(1, zoom) / (2 * tan(horizontalFieldOfView * .pi / 360))
         // Device axes are portrait x-right, y-up, z-toward-viewer.
         // The alignment reverses the apparent rotation/translation of the scene.
-        let dx = -angular.y * focal, dy = angular.x * focal
-        return .init(x: dx * cos(angle) - dy * sin(angle), y: dx * sin(angle) + dy * cos(angle), angle: angular.z)
+        // Seen from the front camera, pitch and roll reverse; mirroring then reverses x and roll.
+        let dx = -angular.y * focal, dy = (front ? -angular.x : angular.x) * focal
+        let x = dx * cos(angle) - dy * sin(angle)
+        return .init(x: front ? -x : x, y: dx * sin(angle) + dy * cos(angle), angle: angular.z)
     }
 }
 

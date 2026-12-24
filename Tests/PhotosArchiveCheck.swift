@@ -1,7 +1,8 @@
 import CoreImage
 import Foundation
 
-/// Library rules for keeping originals and developments in Photos instead of on the iPhone.
+/// Library rules for removing originals and developments from the iPhone and bringing them back.
+/// Whether anything was saved to Photos must not matter.
 @main struct PhotosArchiveCheck {
     @MainActor static func main() throws {
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -19,10 +20,6 @@ import Foundation
         let original = frame.original(in: directory)
         precondition(frame.originalCanBeArchived && frame.originalAvailable && !frame.originalSavedToPhotos)
 
-        // An original can't be removed before it is saved to Photos.
-        do { try library.archiveOriginal(frame: frame.id); preconditionFailure("Archived an unsaved original.") } catch {}
-        precondition(files.fileExists(atPath: original.path))
-
         // Fake a finished development with a full scan and heavy working files.
         let run = UUID()
         let runFolder = frame.run(run, in: directory)
@@ -38,36 +35,33 @@ import Foundation
         var reopened = Library(directory: directory)
         precondition(reopened.developmentBytes(reopened.frames[0]) > 250_000)
 
-        // A development can't be removed until it is saved to Photos.
-        do { try reopened.archiveDevelopment(frame: frame.id); preconditionFailure("Archived an unsaved development.") } catch {}
-        try reopened.recordPhotosSave(frame: frame.id, run: run)
+        // Removing a development doesn't need a copy in Photos.
         try reopened.archiveDevelopment(frame: frame.id)
         var current = reopened.frames[0]
-        precondition(current.scanArchived && current.savedToPhotos && current.state == .developed)
+        precondition(current.scanArchived && !current.savedToPhotos && current.state == .developed)
         let left = try files.contentsOfDirectory(atPath: runFolder.path).sorted()
         precondition(left == ["report.json", "thumbnail.jpg"], "Unexpected files after archiving: \(left)")
         precondition(reopened.developmentBytes(current) == 0)
 
         // Archiving the original keeps the frame, its thumbnail and stock, and blocks development.
-        try reopened.recordOriginalSave(frame: frame.id, assetID: "asset-1")
         try reopened.archiveOriginal(frame: frame.id)
         current = reopened.frames[0]
-        precondition(!current.originalAvailable && current.originalAssetID == "asset-1")
+        precondition(!current.originalAvailable && !current.originalSavedToPhotos)
         precondition(!files.fileExists(atPath: original.path))
         reopened = Library(directory: directory)
         current = reopened.frames[0]
         precondition(!current.originalAvailable && current.scanArchived, "Archive state must survive a relaunch.")
         precondition(files.fileExists(atPath: runFolder.appending(path: "thumbnail.jpg").path),
-                     "Cleanup must keep the archived development while the original is in Photos.")
+                     "Cleanup must keep the archived development while the original is away.")
         reopened.enqueue([frame.id])
         precondition(reopened.frames[0].state == .developed && reopened.notice != nil, "A frame without its original must not develop.")
         reopened.notice = nil
 
         // Restoring puts the same bytes back and allows development again.
-        let fetched = directory.appending(path: "from-photos.heic")
+        let fetched = directory.appending(path: "fetched.heic")
         try heic.write(to: fetched)
         try reopened.restoreOriginal(frame: frame.id, from: fetched, assetID: nil)
-        precondition(reopened.frames[0].originalAvailable && reopened.frames[0].originalAssetID == "asset-1")
+        precondition(reopened.frames[0].originalAvailable)
         let restored = try Data(contentsOf: original)
         precondition(restored == heic)
         reopened.toggleQueue() // pause so the enqueued frame stays queued
@@ -91,6 +85,6 @@ import Foundation
         precondition(![Input.hdr, .multiple, .video, .chart].contains { input in
             Frame(id: UUID(), date: Date(), stock: stock, seed: 1, input: input, capture: CaptureInfo()).originalCanBeArchived
         })
-        print("Passed: originals and developments move to Photos only after saving, survive relaunch, block development, and restore.")
+        print("Passed: removing originals and developments ignores Photos, survives relaunch, blocks development, and restores.")
     }
 }

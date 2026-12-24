@@ -2,6 +2,7 @@
 import Foundation
 import Network
 import Observation
+import OSLog
 import UIKit
 @preconcurrency import GoogleSignIn
 
@@ -91,9 +92,11 @@ enum FrameSync: Equatable, Sendable {
     private enum Keys {
         static let automatic = "driveAutomaticBackup", cellular = "driveUseCellular"
         static let deleted = "driveDeletedFrames"
-        static let confirmed = "driveConfirmedFrames"
+        /// Version 2: earlier confirmations could accept a backup that lost files to Free up space.
+        static let confirmed = "driveConfirmedFrames2"
         static let optimize = "driveOptimizeStorage", keep = "driveKeepOnIPhone", opened = "frameLastOpened"
     }
+    private static let log = Logger(subsystem: "app.silverline", category: "DriveSync")
     private var again = false
     /// The next pass rereads the Drive listing instead of reusing the one in memory.
     private var refresh = true
@@ -305,12 +308,32 @@ enum FrameSync: Equatable, Sendable {
                 work.append((frame, record))
                 if states[frame.id] != .uploading { states[frame.id] = .pending }
             }
+            // Settle frames that match their Drive version without reading photos, such as
+            // the whole library after a reinstall. Only the rest need hashing.
+            let latest = snapshot.latest
+            let candidates = work.compactMap { frame, _ in latest[frame.id].map { _ in (frame, snapshot.headers(frame.id)) } }
+            if !candidates.isEmpty {
+                let matched = await Task.detached(priority: .utility) {
+                    Set(candidates.filter { FrameBackup.matches($0.0, library: directory, versions: $0.1) }.map(\.0.id))
+                }.value
+                for (frame, record) in work where matched.contains(frame.id) {
+                    guard let version = latest[frame.id] else { continue }
+                    states[frame.id] = .synced
+                    confirm(frame.id, record: record, version: version.id)
+                }
+                work.removeAll { matched.contains($0.0.id) }
+                saveConfirmed()
+                Self.log.notice("Matched \(matched.count, privacy: .public) frames to Drive without reading them; \(work.count, privacy: .public) left to check")
+            }
             for (index, (frame, record)) in work.enumerated() {
                 guard account != nil else { return }
+                // Keep progress if iOS closes the app before the pass ends.
+                if index > 0, index.isMultiple(of: 10) { saveConfirmed(); FrameBackup.digests.save() }
                 checking = (index, work.count)
                 let prepared: FrameBackup.Prepared
+                let previous = snapshot.headers(frame.id)
                 do {
-                    prepared = try await Task.detached(priority: .utility) { try FrameBackup.prepare(frame: frame, library: directory) }.value
+                    prepared = try await Task.detached(priority: .utility) { try FrameBackup.prepare(frame: frame, library: directory, previous: previous) }.value
                 } catch {
                     states[frame.id] = .failed(error.localizedDescription)
                     continue
@@ -322,6 +345,9 @@ enum FrameSync: Equatable, Sendable {
                 }
                 states[frame.id] = .pending
                 guard uploadsAllowed else { continue }
+                let stored = Dictionary((snapshot.latest[frame.id]?.header.entries ?? []).map { ($0.path, $0.sha256) }, uniquingKeysWith: { first, _ in first })
+                let changed = prepared.header.entries.filter { stored[$0.path] != $0.sha256 }.map(\.path)
+                Self.log.notice("Backing up \(frame.id.uuidString, privacy: .public): \(stored.isEmpty ? "no version in Drive" : "changed " + changed.joined(separator: ", "), privacy: .public)")
                 // The frame may have been removed, offloaded or changed while files were hashed.
                 guard let latest = library.frames.first(where: { $0.id == frame.id }), !latest.driveOnly,
                       Self.record(latest) == record else { continue }
@@ -333,7 +359,7 @@ enum FrameSync: Equatable, Sendable {
                     cloud = snapshot
                     changedDrive = true
                     states[frame.id] = .synced
-                    if let version = snapshot.current(prepared.header) { confirm(frame.id, record: record, version: version.id) }
+                    if let version = snapshot.current(prepared.header) { confirm(frame.id, record: record, version: version.id); saveConfirmed() }
                 } catch is CancellationError {
                     states[frame.id] = .pending
                     break
@@ -351,6 +377,11 @@ enum FrameSync: Equatable, Sendable {
             for key in confirmed.keys where UUID(uuidString: key).map({ !ids.contains($0) }) ?? true { confirmed[key] = nil }
             saveConfirmed()
             FrameBackup.digests.save()
+            let backups = snapshot.latest.values.map(\.header)
+            let scanless = Set(backups.filter { !$0.scanIncluded }.map(\.frameID))
+            let lostScans = library.frames.filter { $0.scanArchived && scanless.contains($0.id) }.count
+            let lostOriginals = backups.filter { !$0.originalIncluded }.count
+            Self.log.notice("Drive holds \(backups.count, privacy: .public) frames; \(lostScans, privacy: .public) freed scans and \(lostOriginals, privacy: .public) originals are not in it")
             await optimizeStorage(snapshot)
             // Replaced versions and their files only appear after uploads or a fresh listing.
             if changedDrive && online {
@@ -428,7 +459,8 @@ enum FrameSync: Equatable, Sendable {
         for frame in candidates {
             guard let free = Self.freeSpace(at: directory), free < Self.reserve, optimize else { break }
             // Confirm again that exactly these files are in Drive; the frame may have changed.
-            guard let prepared = try? await Task.detached(priority: .utility, operation: { try FrameBackup.prepare(frame: frame, library: directory) }).value,
+            let previous = snapshot.headers(frame.id)
+            guard let prepared = try? await Task.detached(priority: .utility, operation: { try FrameBackup.prepare(frame: frame, library: directory, previous: previous) }).value,
                   let version = snapshot.current(prepared.header), !viewing.contains(frame.id),
                   library.frames.first(where: { $0.id == frame.id })?.state == frame.state else { continue }
             do {
@@ -453,7 +485,8 @@ enum FrameSync: Equatable, Sendable {
             for id in ids {
                 guard current != id, let frame = library.frames.first(where: { $0.id == id }), !frame.driveOnly else { continue }
                 let directory = library.directory
-                guard let prepared = try? await Task.detached(priority: .userInitiated, operation: { try FrameBackup.prepare(frame: frame, library: directory) }).value,
+                let previous = snapshot.headers(id)
+                guard let prepared = try? await Task.detached(priority: .userInitiated, operation: { try FrameBackup.prepare(frame: frame, library: directory, previous: previous) }).value,
                       let version = snapshot.current(prepared.header) else { skipped += 1; continue }
                 do {
                     try library.offloadToDrive(frame: id, version: version.id)
@@ -464,27 +497,78 @@ enum FrameSync: Equatable, Sendable {
         } catch { library.notice = error.localizedDescription }
     }
 
-    /// Restores a Drive-only frame's files to the iPhone.
+    enum Freeable: Sendable { case developments, originals }
+
+    /// Removes developments or originals from the iPhone after confirming that Drive has
+    /// exactly these files. The backup itself does not change.
+    func free(_ kind: Freeable, frames ids: [UUID]) async {
+        guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
+        do {
+            guard let snapshot = try await currentLibrary(backup) else { throw FilmError.message("Nothing is backed up to Google Drive yet.") }
+            let directory = library.directory
+            var removed = 0, freed: Int64 = 0, kept = 0
+            for id in ids {
+                guard current != id, let frame = library.frames.first(where: { $0.id == id }), !frame.driveOnly else { continue }
+                let previous = snapshot.headers(id)
+                guard let prepared = try? await Task.detached(priority: .userInitiated, operation: { try FrameBackup.prepare(frame: frame, library: directory, previous: previous) }).value,
+                      let version = snapshot.current(prepared.header),
+                      kind == .developments ? version.header.scanIncluded : version.header.originalIncluded,
+                      let latest = library.frames.first(where: { $0.id == id }), Self.record(latest) == Self.record(frame) else { kept += 1; continue }
+                let bytes = kind == .developments ? library.developmentBytes(frame) : library.originalBytes(frame)
+                do {
+                    if kind == .developments { try library.archiveDevelopment(frame: id) } else { try library.archiveOriginal(frame: id) }
+                    removed += 1
+                    freed += bytes
+                } catch { kept += 1 }
+            }
+            library.notice = "Removed \(removed) \(kind == .developments ? "developments" : "originals") from this iPhone, freeing \(PhotosArchive.format(freed)). They stay in Google Drive."
+                + (kept > 0 ? " \(kept) aren't fully backed up yet and were kept." : "")
+        } catch { library.notice = error.localizedDescription }
+        kick()
+    }
+
+    /// Drive can bring back everything Free up space removed from this frame.
+    func canDownloadFreed(_ frame: Frame) -> Bool {
+        guard signedIn, frame.freed, let header = cloud?.latest[frame.id]?.header else { return false }
+        return (!frame.scanArchived || header.scanIncluded) && (frame.originalArchived != true || header.originalIncluded)
+    }
+
+    /// Restores the files of a Drive-only or freed frame to the iPhone.
     func download(_ id: UUID) async {
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
-        guard let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly, states[id] != .downloading else { return }
+        guard let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly || frame.freed, states[id] != .downloading else { return }
+        let before = states[id]
         states[id] = .downloading
-        let stage = library.directory.appending(path: ".download-\(UUID().uuidString)")
+        let directory = library.directory
+        let stage = directory.appending(path: ".download-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
         do {
             var snapshot = cloud
-            if snapshot?.versions.contains(where: { $0.id == frame.driveVersion && $0.complete }) != true {
+            if frame.driveOnly ? snapshot?.versions.contains(where: { $0.id == frame.driveVersion && $0.complete }) != true : snapshot == nil {
                 snapshot = try await backup.library(create: false)
                 cloud = snapshot
             }
-            guard let snapshot, let version = snapshot.versions.first(where: { $0.id == frame.driveVersion && $0.complete }) ?? snapshot.latest[id] else {
-                throw FilmError.message("This frame's backup is incomplete in Google Drive.")
+            let version: DriveFrameVersion?
+            if frame.driveOnly {
+                version = snapshot?.versions.first { $0.id == frame.driveVersion && $0.complete } ?? snapshot?.latest[id]
+            } else {
+                // The download replaces the local record, so Drive must have its latest changes.
+                let previous = snapshot?.headers(id) ?? []
+                let prepared = try await Task.detached(priority: .userInitiated) { try FrameBackup.prepare(frame: frame, library: directory, previous: previous) }.value
+                version = snapshot?.current(prepared.header)
+                guard version != nil else { throw FilmError.message("Wait for this frame to finish backing up, then download it.") }
             }
+            guard let snapshot, let version else { throw FilmError.message("This frame's backup is incomplete in Google Drive.") }
             let record = try await backup.restore(version, in: snapshot, to: stage)
+            if !frame.driveOnly {
+                guard let latest = library.frames.first(where: { $0.id == id }), Self.record(latest) == Self.record(frame) else {
+                    throw FilmError.message("This frame changed while it was downloading. Try again.")
+                }
+            }
             try library.adoptDownload(record, staged: stage)
             states[id] = .synced
         } catch {
-            states[id] = .driveOnly
+            states[id] = frame.driveOnly ? .driveOnly : before
             library.notice = error.localizedDescription
         }
         kick()

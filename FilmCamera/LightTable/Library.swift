@@ -28,11 +28,11 @@ struct Frame: Codable, Identifiable, Sendable {
     var error: String?
     /// PhotoKit identifier of this frame's original, once saved to Photos.
     private(set) var originalAssetID: String?
-    /// The original was removed from the library and lives only in Photos.
+    /// The original was removed from this iPhone with Free up space.
     private(set) var originalArchived: Bool?
     /// The original was lost, but the frame metadata or developed scan was recovered.
     private(set) var originalMissing: Bool?
-    /// A development whose full-size files were removed after saving it to Photos.
+    /// A development whose full-size files were removed with Free up space.
     private(set) var archivedRunID: UUID?
     /// The Google Drive version this frame lives in. Only its record and a thumbnail
     /// remain on the iPhone; downloading the version restores the complete frame.
@@ -46,8 +46,9 @@ struct Frame: Codable, Identifiable, Sendable {
     var originalSavedToPhotos: Bool { originalAssetID != nil }
     /// The latest scan is kept only as a thumbnail; the full scan is in Photos.
     var scanArchived: Bool { finishedID != nil && archivedRunID == finishedID }
-    /// Single-file originals that Photos stores as-is. Brackets, composites and
-    /// log video need sidecar files that Photos can't keep.
+    /// Free up space removed some of this frame's files from the iPhone.
+    var freed: Bool { scanArchived || originalArchived == true }
+    /// Single-file originals, which can be removed or saved on their own.
     var originalCanBeArchived: Bool { [.bayer, .proRAW, .imported, .heic].contains(input) }
 
     mutating func recordPhotosSave(_ run: UUID) {
@@ -62,6 +63,14 @@ struct Frame: Codable, Identifiable, Sendable {
     }
     mutating func markDevelopmentArchived(_ run: UUID) { archivedRunID = run }
     mutating func markDriveOnly(_ version: String?) { driveVersion = version }
+
+    /// The record as a backup keeps it: files removed only from this iPhone still count as present.
+    func asBackedUp(development: Bool, original: Bool) -> Frame {
+        var frame = self
+        if development { frame.archivedRunID = nil }
+        if original { frame.originalArchived = nil }
+        return frame
+    }
 
     mutating func preservePhotosSave(from current: Frame) {
         savedRunID = current.savedRunID
@@ -248,7 +257,7 @@ struct Frame: Codable, Identifiable, Sendable {
             guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing else { continue }
             guard frame.originalAvailable else {
                 notice = frame.driveOnly ? "Download this frame from Google Drive before developing it again."
-                    : frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Restore the original from Photos before developing this frame again."
+                    : frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Download the original before developing this frame again."
                 continue
             }
             if restart || settings != nil || stock != nil || frame.state == .developed {
@@ -305,12 +314,12 @@ struct Frame: Codable, Identifiable, Sendable {
         try save(frame)
     }
 
-    /// Removes the original once the caller has verified the copy in Photos.
+    /// Removes the original once the caller has verified the copy in Google Drive.
     /// The frame keeps its preview, latest scan, stock and settings.
     func archiveOriginal(frame id: UUID) throws {
         guard var frame = frames.first(where: { $0.id == id }) else { return }
-        guard frame.originalCanBeArchived, frame.originalSavedToPhotos, frame.originalAvailable else {
-            throw FilmError.message("Save this original to Photos first.")
+        guard frame.originalCanBeArchived, frame.originalAvailable else {
+            throw FilmError.message("This original can't be removed on its own.")
         }
         guard active != id, frame.state != .developing, frame.state != .queued else {
             throw FilmError.message("Wait for development to finish before removing the original.")
@@ -353,13 +362,11 @@ struct Frame: Codable, Identifiable, Sendable {
         return Int64((try? frame.original(in: directory).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
-    /// Replaces a development saved to Photos with a thumbnail and its recipe.
-    /// Redeveloping recreates the full files from the original.
+    /// Replaces a development with a thumbnail and its recipe once the caller has verified
+    /// the copy in Google Drive. Downloading or redeveloping brings back the full files.
     func archiveDevelopment(frame id: UUID) throws {
         guard var frame = frames.first(where: { $0.id == id }), let runID = frame.finishedID else { return }
-        guard frame.savedToPhotos, !frame.scanArchived else {
-            throw FilmError.message("Save this development to Photos first.")
-        }
+        guard !frame.scanArchived else { return }
         guard active != id, frame.state != .developing, frame.state != .queued, retainedRuns[runID] == nil else {
             throw FilmError.message("Wait for development to finish before removing it.")
         }
@@ -464,10 +471,13 @@ struct Frame: Codable, Identifiable, Sendable {
         try save(frame)
     }
 
-    /// Replaces a Drive-only frame with its complete, verified download.
+    /// Replaces a frame whose files are missing here with its complete, verified download.
     func adoptDownload(_ record: Frame, staged: URL) throws {
-        guard let current = frames.first(where: { $0.id == record.id }), current.driveOnly else {
+        guard let current = frames.first(where: { $0.id == record.id }), current.driveOnly || current.freed else {
             throw FilmError.message("This frame is already on the iPhone.")
+        }
+        guard active != record.id, current.state != .developing, current.state != .queued else {
+            throw FilmError.message("Wait for development to finish before downloading this frame.")
         }
         var frame = record
         frame.markDriveOnly(nil)

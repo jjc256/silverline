@@ -62,7 +62,7 @@ struct CrystalGrid {
 }
 
 actor Developer {
-    static let revision = 20
+    static let revision = 21
 
     private struct Uniforms {
         var geometry, flags, population: SIMD4<UInt32>

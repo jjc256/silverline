@@ -133,6 +133,14 @@ actor FakeDrive: DriveStore {
         guard let reread = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
         precondition(reread.versions.count == frames.count && reread.versions.allSatisfy(\.complete))
 
+        // Unchanged frames match their Drive version without being hashed.
+        for item in prepared {
+            guard let frame = frames.first(where: { $0.id == item.header.frameID }), reread.latest[frame.id] != nil else {
+                throw FilmError.message("A backed-up frame is missing.")
+            }
+            precondition(FrameBackup.matches(frame, library: source, versions: reread.headers(frame.id)), "An unchanged frame did not match its backup.")
+        }
+
         // A new session reads version records from the cache, and refetches a tampered one.
         let reads = await drive.downloadCount()
         let reopened = DriveFrameBackup(store: drive, cache: cache)
@@ -200,6 +208,47 @@ actor FakeDrive: DriveStore {
         let backPrint = try FrameBackup.prepare(frame: back, library: phone).header.fingerprint
         precondition(backPrint == target.header.fingerprint, "Downloaded frame differs from its backup.")
 
+        // Free up space changes nothing in Drive: removed files stay in the backup, and
+        // a backup made without them is repaired while an older version still has them.
+        let freedPhone = root.appending(path: "freed")
+        try manager.copyItem(at: source, to: freedPhone)
+        let tidy = Library(directory: freedPhone)
+        let space = DriveFrameBackup(store: FakeDrive(), cache: nil)
+        guard var spaceLibrary = try await space.library(create: true) else { throw FilmError.message("No library.") }
+        for id in tidy.frames.map(\.id) {
+            func current() -> Frame { tidy.frames.first { $0.id == id }! }
+            guard let run = current().finishedID else { continue }
+            let full = try FrameBackup.prepare(frame: current(), library: freedPhone)
+            spaceLibrary = try await space.backup(full, in: spaceLibrary).library
+            try tidy.archiveDevelopment(frame: id)
+            if current().originalCanBeArchived { try tidy.archiveOriginal(frame: id) }
+            precondition(current().scanArchived && !manager.fileExists(atPath: current().run(run, in: freedPhone).appending(path: "scan.heic").path))
+            let after = try FrameBackup.prepare(frame: current(), library: freedPhone, previous: spaceLibrary.headers(id))
+            precondition(after.header.fingerprint == full.header.fingerprint, "Freeing space changed the backup.")
+            precondition(FrameBackup.matches(current(), library: freedPhone, versions: spaceLibrary.headers(id)), "A freed frame did not match its backup.")
+            let damaged = try FrameBackup.prepare(frame: current(), library: freedPhone)
+            precondition(damaged.header.fingerprint != full.header.fingerprint)
+            try await Task.sleep(for: .milliseconds(20))
+            spaceLibrary = try await space.backup(damaged, in: spaceLibrary).library
+            precondition(!FrameBackup.matches(current(), library: freedPhone, versions: spaceLibrary.headers(id)), "An incomplete backup was accepted.")
+            let repaired = try FrameBackup.prepare(frame: current(), library: freedPhone, previous: spaceLibrary.headers(id))
+            precondition(repaired.header.fingerprint == full.header.fingerprint, "An incomplete backup was not repaired.")
+        }
+        for id in tidy.frames.map(\.id) where spaceLibrary.latest[id] != nil {
+            // With the incomplete version newest, an original's only backup must survive cleanup.
+            let hadOriginal = spaceLibrary.headers(id).contains(where: \.originalIncluded)
+            let (safe, _) = try await space.prune(spaceLibrary)
+            precondition(safe.headers(id).contains(where: \.originalIncluded) == hadOriginal, "Pruning deleted the only backup of an original.")
+            // Downloading a freed frame brings back its full files.
+            guard let full = spaceLibrary.versions.first(where: { $0.header.frameID == id && $0.header.scanIncluded && $0.header.originalIncluded }),
+                  let run = tidy.frames.first(where: { $0.id == id })?.finishedID else { throw FilmError.message("The full backup is gone.") }
+            let stage = freedPhone.appending(path: ".download-test")
+            try tidy.adoptDownload(try await space.restore(full, in: spaceLibrary, to: stage), staged: stage)
+            let whole = tidy.frames.first { $0.id == id }!
+            precondition(!whole.freed && whole.originalAvailable && manager.fileExists(atPath: whole.run(run, in: freedPhone).appending(path: "scan.heic").path)
+                         && manager.fileExists(atPath: whole.original(in: freedPhone).path), "Downloading a freed frame did not restore its files.")
+        }
+
         // Frames that exist only in Drive appear as placeholders.
         let other = root.appending(path: "other-phone")
         try manager.createDirectory(at: other, withIntermediateDirectories: true)
@@ -254,6 +303,7 @@ actor FakeDrive: DriveStore {
         scanBytes.append(contentsOf: [1, 2, 3])
         try scanBytes.write(to: newScan)
         let oldScanSHA = prepared[0].header.entries.first { $0.path.hasSuffix("scan.heic") }!.sha256
+        precondition(!FrameBackup.matches(changedRecord, library: redeveloped, versions: [prepared[0].header]), "A changed scan matched its old backup.")
         let newer = try FrameBackup.prepare(frame: changedRecord, library: redeveloped)
         try await Task.sleep(for: .milliseconds(20))
         let redevelop = try await service.backup(newer, in: cleaned)

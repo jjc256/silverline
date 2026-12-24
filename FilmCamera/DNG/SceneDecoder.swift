@@ -70,8 +70,10 @@ enum SceneDecoder {
             let images = try (0..<3).map { try linearRAW(folder.appending(path: HDRBracket.filename($0)),
                                                         noiseReduction: noiseReduction) }
             let exposures = recipe.exposures.map { $0.seconds * $0.iso }
-            let merged = try hdr(images, exposures: exposures)
-            return renderedRAW(merged, rawColor: rawColor)
+            // Green clips first after white balance, at the DNG's baseline exposure gain.
+            let baseline = configuredRAW(folder.appending(path: HDRBracket.filename(0)))?.baselineExposure ?? 0
+            let merged = try hdr(images, exposures: exposures, shortClip: baseline.isFinite ? exp2(baseline) : 1)
+            return renderedRAW(compressHighlights(merged, white: highlightWhite(merged)), rawColor: rawColor)
         case .heic:
             image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
         case .bayer, .proRAW, .imported:
@@ -202,31 +204,40 @@ enum SceneDecoder {
             vec3 lower = max(vec3(0.0), min(expected, vec3(0.94)) - min(observed, vec3(0.94)));
             vec3 error = mix(difference, lower, step(vec3(0.94), reference));
             vec3 tolerance = vec3(0.015 + 0.009 * ratio) + 0.16 * max(expected, observed);
-            return peak(error / tolerance);
+            // Channels clip at different levels and change the color, so only luminance
+            // is a usable lower bound once the reference clips.
+            vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+            float e = dot(expected, luma);
+            float o = dot(observed, luma);
+            float bound = max(0.0, e - o) / (0.015 + 0.009 * ratio + 0.16 * max(e, o));
+            return mix(peak(error / tolerance), bound, step(0.94, peak(reference)));
         }
-        kernel vec4 merge(__sample low, __sample middle, __sample high, float lowRatio, float highRatio) {
+        kernel vec4 merge(__sample low, __sample middle, __sample high, float lowRatio, float highRatio, float lowClip) {
             vec3 ref = middle.rgb;
             float bright = peak(ref);
             float dark = dot(max(ref, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            float lowWeight = smoothstep(0.65, 0.98, bright)
-                * (1.0 - smoothstep(0.75, 0.98, peak(low.rgb))) * step(0.99, low.a);
+            // BaselineExposure scales the decoded clip point above 1, so neither frame's
+            // absolute level shows that it is unclipped. The short exposure always holds
+            // at least as much highlight information as the reference.
+            float lowWeight = smoothstep(0.65, 0.98, bright) * step(0.99, low.a);
             float highWeight = (1.0 - smoothstep(0.018, 0.15, dark))
                 * (1.0 - smoothstep(0.75, 0.98, peak(high.rgb))) * step(0.99, high.a);
             float lowMotion = mismatch(low.rgb, ref, lowRatio);
             float highMotion = mismatch(high.rgb, ref, highRatio);
             lowWeight *= 1.0 - smoothstep(0.7, 1.3, lowMotion);
             highWeight *= 1.0 - smoothstep(0.7, 1.3, highMotion);
-            vec3 lowValue = low.rgb / lowRatio;
+            // Channels that clip at different levels turn white lights magenta.
+            // Fade to neutral where the short exposure clips too.
+            float lowPeak = peak(low.rgb);
+            vec3 lowValue = mix(low.rgb, vec3(lowPeak), smoothstep(0.75, 1.0, lowPeak / lowClip)) / lowRatio;
             vec3 highValue = high.rgb / highRatio;
-            // Preserve actual extended-range information when the reference already carries it.
-            lowWeight *= 1.0 - smoothstep(1.02, 1.3, bright);
             return vec4(mix(mix(ref, highValue, highWeight), lowValue, lowWeight), middle.a);
         }
         """)
 
     // Register downsampled linear images against the middle exposure. The robust
     // cost is capped so moving objects cannot dominate the camera-motion estimate.
-    static func hdr(_ images: [CIImage], exposures: [Double]) throws -> CIImage {
+    static func hdr(_ images: [CIImage], exposures: [Double], shortClip: Float = 1) throws -> CIImage {
         guard images.count == 3, exposures.count == 3,
               exposures.allSatisfy({ $0.isFinite && $0 > 0 }),
               exposures[0] < exposures[1], exposures[1] < exposures[2],
@@ -315,10 +326,60 @@ enum SceneDecoder {
                 aligned[index] = CIImage(color: .clear).cropped(to: bounds)
             }
         }
-        guard let merged = hdrMerge?.apply(extent: bounds, arguments: [aligned[0], reference, aligned[2], ratios[0], ratios[2]]) else {
+        guard let merged = hdrMerge?.apply(extent: bounds, arguments: [aligned[0], reference, aligned[2], ratios[0], ratios[2], shortClip]) else {
             throw FilmError.message("HDR merge could not be initialized.")
         }
         return merged
+    }
+
+    // A logarithmic shoulder with a continuous slope at the knee. Scaling all channels
+    // together keeps color, and mapping each one separately fades it toward white as
+    // film does. The blend keeps lamps colored without tinting bright white objects.
+    private static let highlightShoulder = CIColorKernel(source: """
+        kernel vec4 highlightShoulder(__sample pixel, float knee, float curve) {
+            float bright = max(pixel.r, max(pixel.g, pixel.b));
+            if (bright <= knee) return pixel;
+            float mapped = knee + log(1.0 + curve * (bright - knee)) / curve;
+            vec3 over = max(pixel.rgb - vec3(knee), vec3(0.0));
+            vec3 separate = min(pixel.rgb, vec3(knee)) + log(vec3(1.0) + curve * over) / curve;
+            return vec4(mix(pixel.rgb * (mapped / bright), separate, 0.6), pixel.a);
+        }
+        """)
+
+    /// The scene level of the brightest lights, ignoring isolated hot pixels.
+    static func highlightWhite(_ image: CIImage) -> Float {
+        let extent = image.extent
+        guard !extent.isEmpty, !extent.isInfinite else { return 1 }
+        let scale = min(1, 768 / max(extent.width, extent.height))
+        let width = Int(extent.width * scale), height = Int(extent.height * scale)
+        guard width > 0, height > 0 else { return 1 }
+        var rgba = [SIMD4<Float>](repeating: .zero, count: width * height)
+        let reduced = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let context = CIContext(options: [.workingColorSpace: linear, .cacheIntermediates: false])
+        rgba.withUnsafeMutableBytes {
+            context.render(reduced, toBitmap: $0.baseAddress!, rowBytes: width * 16,
+                           bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                           format: .RGBAf, colorSpace: linear)
+        }
+        let peaks = rgba.map { max($0.x, max($0.y, $0.z)) }.filter(\.isFinite).sorted()
+        guard !peaks.isEmpty else { return 1 }
+        return min(64, max(1, peaks[Int(Double(peaks.count - 1) * 0.9998)]))
+    }
+
+    /// Fit recovered highlights into the range where the film print still separates
+    /// tones, just above scene white. Levels up to the knee are unchanged, and a scene
+    /// without recovered highlights is returned as it is.
+    static func compressHighlights(_ image: CIImage, white: Float) -> CIImage {
+        let knee: Float = 0.5, target: Float = 1.2
+        guard white.isFinite, white > target * 1.02 else { return image }
+        // Solve for the curvature that maps `white` to `target` with unit slope at the knee.
+        var low: Float = 0.0001, high: Float = 1000
+        for _ in 0..<40 {
+            let middle = (low * high).squareRoot()
+            if (target - knee) * middle < log(1 + middle * (white - knee)) { low = middle } else { high = middle }
+        }
+        return highlightShoulder?.apply(extent: image.extent, arguments: [image, knee, high]) ?? image
     }
 
     static func thumbnail(_ image: CIImage) -> Data? {

@@ -61,6 +61,12 @@ extension DriveLibrary {
         versions.first { $0.complete && $0.header.frameID == header.frameID && $0.header.fingerprint == header.fingerprint }
     }
 
+    /// A frame's complete versions, newest first.
+    func headers(_ id: UUID) -> [FrameBackup.Header] {
+        versions.filter { $0.complete && $0.header.frameID == id }
+            .sorted { $0.manifest.backedUpAt > $1.manifest.backedUpAt }.map(\.header)
+    }
+
     /// The newest complete version of each frame.
     var latest: [UUID: DriveFrameVersion] {
         var result: [UUID: DriveFrameVersion] = [:]
@@ -356,13 +362,17 @@ actor DriveFrameBackup {
         // Upload a few objects at once; each is verified independently, and the
         // version below is written only after all of them succeed.
         let store = self.store, folder = prepared.folder, dataFolder = library.dataFolder, tag = self.tag, kind = blobKind
+        let record = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: record) }
+        try prepared.record.write(to: record, options: .atomic)
         try await withThrowingTaskGroup(of: (FrameBackup.Entry, DriveFile).self) { group in
             var pending = missing[...]
             func launch() {
                 guard let entry = pending.popFirst() else { return }
                 group.addTask {
-                    let source = folder.appending(path: entry.path)
-                    let object = try await store.upload(file: source, name: "\(entry.sha256)-\(source.lastPathComponent)", parent: dataFolder,
+                    let name = (entry.path as NSString).lastPathComponent
+                    let source = entry.path == "frame.json" ? record : folder.appending(path: entry.path)
+                    let object = try await store.upload(file: source, name: "\(entry.sha256)-\(name)", parent: dataFolder,
                         properties: [tag: kind, "sha256": entry.sha256], expectedBytes: entry.bytes, expectedSHA256: entry.sha256)
                     guard object.matches(entry) else { throw FilmError.message("A Drive object could not be verified.") }
                     return (entry, object)
@@ -418,6 +428,8 @@ actor DriveFrameBackup {
         let latest = library.latest
         let stale = library.versions.filter { version in
             guard let newest = latest[version.header.frameID], newest.id != version.id else { return false }
+            // Never drop the only backup of an original.
+            guard newest.header.originalIncluded || !version.header.originalIncluded else { return false }
             return version.manifest.backedUpAt <= newest.manifest.backedUpAt
         }
         try await deleteAll(stale.map(\.id))

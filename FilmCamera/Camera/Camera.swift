@@ -87,6 +87,11 @@ struct Shot: Sendable {
     private(set) var preferProRAW = false
     private(set) var mode = CaptureMode.photo
     var supportsVideo = false
+    /// False until the video encoder has opened once, which can take several seconds after launch.
+    private(set) var videoReady = false
+    var preparingVideo: Bool { mode == .video && input == .video && !videoReady }
+    /// Whether video can be recorded once any brief camera work finishes. The record button is gray until then.
+    var videoAvailableNow: Bool { input == .video && videoReady }
     private(set) var recordingStarted: Date?
     var recording: Bool { recordingStarted != nil }
     var meterReading: Int?
@@ -112,7 +117,7 @@ struct Shot: Sendable {
 
     var canCapture: Bool {
         guard !busy, !zooming, let input else { return false }
-        if mode == .video { return input == .video }
+        if mode == .video { return videoAvailableNow }
         return input == .bayer || (input == .proRAW && preferProRAW) || fallbackAllowed
     }
 
@@ -136,6 +141,12 @@ struct Shot: Sendable {
         do {
             input = try await hardware.configure(id: id, preferProRAW: preferProRAW, video: mode == .video)
             selected = id
+            if input == .video, !videoReady {
+                Task {
+                    await hardware.encoderReady()
+                    videoReady = true
+                }
+            }
             if !retainZoom { zoom = lenses.first { $0.id == id }?.opticalZoom ?? 1 }
             hardware.setMeterCrop(cropFactor)
             captureRotation = hardware.captureDevice(id: id).map {
@@ -164,7 +175,7 @@ struct Shot: Sendable {
             busy = false
         }
         mode = next
-        if next == .video, isFront, let wide = rearLenses.first(where: { $0.name == "Wide" }) ?? rearLenses.first {
+        if next == .video, isFront, !hardware.videoAvailable(id: selected), let wide = rearLenses.first(where: { $0.name == "Wide" }) ?? rearLenses.first {
             await select(wide.id)
         } else {
             await select(selected, retainZoom: true)
@@ -174,7 +185,7 @@ struct Shot: Sendable {
     /// Starts a Bayer video recording into `folder`. Exposure and white balance lock until it stops.
     func startRecording(in folder: URL) async throws {
         guard mode == .video, input == .video, canCapture, let captureRotation else {
-            throw FilmError.message("Select a rear lens that provides Bayer video.")
+            throw FilmError.message("Select a camera that provides Bayer video.")
         }
         busy = true
         defer { busy = false }
@@ -245,6 +256,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var videoMode = false
     private var videoTarget: URL?
     private var videoRotation: Double = 0
+    /// Selfies are shown and developed as a mirror image, for video and photos alike.
+    private var videoMirrored = false
     private var videoInfo = CaptureInfo()
     private var videoWriter: BayerVideoWriter?
     private var videoEncoder: BayerBinningEncoder?
@@ -253,14 +266,26 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var droppedFrames = 0
     private var lateFrames = 0
     private var videoRecipeRowBytes: Int?
+    private var videoSensorSize: (width: Int, height: Int)?
+    /// The graded viewfinder image for Bayer video.
+    let bayerPreview = BayerPreview()
+    private var videoDrops: [(time: CMTime, reason: String)] = []
     private let videoMotion = VideoMotionRecorder()
     private var videoFieldOfView: Double = 0
     private var videoFirstHostTime: Double?
+    /// Capture time at which the encoder was ready. Older queued frames are not part of the take.
+    private var videoStart = CMTime.invalid
+    private var encoderWarmed = false
+    private let encoderWarming = DispatchGroup()
 
     private func devices() -> [AVCaptureDevice] {
         let rear = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera,
                                                                   .builtInTelephotoCamera], mediaType: .video, position: .back).devices
-        let front = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+        // The same front camera appears under several device types. On iPhone 17 Pro only
+        // the ultra-wide one (the full square sensor) offers Bayer stills and video.
+        let square = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .front)
+            .flatMap { Self.bayerVideoFormat($0) == nil ? nil : $0 }
+        let front = square ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         return rear + (front.map { [$0] } ?? [])
     }
@@ -304,19 +329,21 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
     }
 
-    /// The camera's largest packed Bayer video format that runs at 24 fps.
+    /// The camera's largest packed Bayer video format that runs at 24 fps. The square front
+    /// sensor lists each size in both directions; the wider one runs along the phone's long side.
     static func bayerVideoFormat(_ camera: AVCaptureDevice) -> AVCaptureDevice.Format? {
         camera.formats.filter { format in
             CMFormatDescriptionGetMediaSubType(format.formatDescription) == VideoLog.bayerPixelFormat
                 && format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= VideoLog.frameRate && $0.maxFrameRate >= VideoLog.frameRate }
         }.max { a, b in
             let x = CMVideoFormatDescriptionGetDimensions(a.formatDescription), y = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
-            return Int(x.width) * Int(x.height) < Int(y.width) * Int(y.height)
+            let areas = (Int(x.width) * Int(x.height), Int(y.width) * Int(y.height))
+            return areas.0 == areas.1 ? x.width < y.width : areas.0 < areas.1
         }
     }
 
     func videoAvailable(id: String) -> Bool {
-        guard let camera = captureDevice(id: id), camera.position == .back else { return false }
+        guard let camera = captureDevice(id: id) else { return false }
         return Self.bayerVideoFormat(camera) != nil
     }
 
@@ -348,6 +375,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             if session.outputs.contains(rawVideo) { session.removeOutput(rawVideo) }
             if session.outputs.contains(audioData) { session.removeOutput(audioData) }
             videoMode = false
+            videoQueue.async { self.bayerPreview.clear() }
+            videoMotion.idle()
             session.sessionPreset = .photo
             guard session.canAddInput(input) else { throw FilmError.message("Could not open this lens.") }
             session.addInput(input)
@@ -362,6 +391,10 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 meter.alwaysDiscardsLateVideoFrames = true
                 meter.setSampleBufferDelegate(self, queue: queue)
                 session.addOutput(meter)
+            }
+            // The front sensor is upright in portrait, but this output turns it sideways by default.
+            if camera.position == .front, let connection = meter.connection(with: .video), connection.isVideoRotationAngleSupported(0) {
+                connection.videoRotationAngle = 0
             }
             if let dimensions = camera.activeFormat.supportedMaxPhotoDimensions.max(by: {
                 Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
@@ -390,8 +423,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         bins = []
         reading = nil
         correction = 0
-        guard let camera = captureDevice(id: id), camera.position == .back, let format = Self.bayerVideoFormat(camera) else {
-            throw FilmError.message("Bayer video uses the rear lenses.")
+        guard let camera = captureDevice(id: id), let format = Self.bayerVideoFormat(camera) else {
+            throw FilmError.message("This camera does not offer Bayer video.")
         }
         let input = try AVCaptureDeviceInput(device: camera)
         session.beginConfiguration()
@@ -412,7 +445,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             if !session.outputs.contains(rawVideo) {
                 guard session.canAddOutput(rawVideo) else { throw FilmError.message("Bayer video output is unavailable.") }
                 session.addOutput(rawVideo)
-                rawVideo.alwaysDiscardsLateVideoFrames = true
+                // Let the camera queue frames through a brief stall instead of discarding them.
+                rawVideo.alwaysDiscardsLateVideoFrames = false
                 rawVideo.setSampleBufferDelegate(self, queue: videoQueue)
             }
             guard rawVideo.availableVideoPixelFormatTypes.contains(VideoLog.bayerPixelFormat) else {
@@ -434,10 +468,40 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             device = camera
             videoMode = true
+            let mirrored = camera.position == .front
+            videoQueue.async { self.videoMirrored = mirrored }
+            videoMotion.warm()
+            warmEncoder()
         }
         session.startRunning()
         guard session.isRunning else { throw FilmError.message("The capture session did not start.") }
         return .video
+    }
+
+    /// The first encoder a launch opens can take about five seconds. Open a throwaway one
+    /// as video mode starts, away from the queue that receives frames.
+    private func warmEncoder() {
+        guard !encoderWarmed else { return }
+        encoderWarmed = true
+        let audio = videoAudioSettings()
+        encoderWarming.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { self.encoderWarming.leave() }
+            let url = FileManager.default.temporaryDirectory.appending(path: "warm-\(UUID().uuidString).mov")
+            if let writer = try? BayerVideoWriter(url: url, width: 2112, height: 1188, audioSettings: audio) {
+                try? writer.prepare()
+                writer.cancel()
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Returns once the encoder has opened, however long that takes. If opening it failed,
+    /// this still returns, and starting a recording reports the error.
+    func encoderReady() async {
+        await withCheckedContinuation { continuation in
+            encoderWarming.notify(queue: .global(qos: .userInitiated)) { continuation.resume() }
+        }
     }
 
     func startVideo(url: URL, rotation: CGFloat, cropFactor: CGFloat, bias: Float) async throws {
@@ -475,7 +539,6 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     self.videoMotion.start()
                     self.videoFieldOfView = fieldOfView
                     self.videoFirstHostTime = nil
-                    self.videoTarget = url
                     self.videoRotation = Double(rotation)
                     self.videoInfo = info
                     self.videoWriter = nil
@@ -483,6 +546,23 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     self.videoError = nil
                     self.droppedFrames = 0
                     self.lateFrames = 0
+                    self.videoDrops = []
+                    // Start the encoder before accepting frames, so the first one doesn't hold up the next.
+                    if let sensor = self.videoSensorSize {
+                        let size = VideoRecipe.encodedSize(sensorWidth: sensor.width, sensorHeight: sensor.height)
+                        do {
+                            let writer = try BayerVideoWriter(url: url, width: size.width, height: size.height, audioSettings: self.videoAudioSettings())
+                            try writer.prepare()
+                            self.videoWriter = writer
+                        } catch {
+                            _ = self.videoMotion.stop(relativeTo: nil, fieldOfView: 0)
+                            try? FileManager.default.removeItem(at: url)
+                            continuation.resume(throwing: error)
+                            return
+                        }
+                    }
+                    self.videoStart = CMClockGetTime(self.session.synchronizationClock ?? CMClockGetHostTimeClock())
+                    self.videoTarget = url
                     continuation.resume()
                 }
             }
@@ -490,17 +570,18 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     func stopVideo() async throws -> Recording {
-        let (writer, target, recipe, info, error, dropped, motion) = await withCheckedContinuation { continuation in
+        let (writer, target, recipe, info, error, dropped, drops, motion) = await withCheckedContinuation { continuation in
             videoQueue.async {
                 let motion = self.videoMotion.stop(relativeTo: self.videoFirstHostTime, fieldOfView: self.videoFieldOfView)
                 let result = (self.videoWriter, self.videoTarget, self.videoRecipe, self.videoInfo, self.videoError,
-                              self.droppedFrames + self.lateFrames, motion)
+                              self.droppedFrames + self.lateFrames, self.videoDrops, motion)
                 self.videoTarget = nil
                 self.videoWriter = nil
                 continuation.resume(returning: result)
             }
         }
         guard let writer, let target, var recipe else {
+            writer?.cancel()
             if let target { try? FileManager.default.removeItem(at: target) }
             throw error ?? FilmError.message("The camera delivered no Bayer video frames.")
         }
@@ -511,7 +592,10 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             throw error
         }
         recipe.frames = writer.frames
-        recipe.droppedFrames = dropped + (error == nil ? 0 : 1)
+        recipe.droppedFrames = dropped + writer.unwrittenFrames + (error == nil ? 0 : 1)
+        if !drops.isEmpty, let first = writer.firstTime {
+            recipe.drops = drops.map { String(format: "%.3f ", CMTimeSubtract($0.time, first).seconds) + $0.reason }
+        }
         recipe.interruption = error?.localizedDescription
         recipe.droppedAudioSamples = writer.droppedAudioSamples
         if let first = writer.firstTime, let last = writer.lastTime {
@@ -528,29 +612,79 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return recording
     }
 
+    private func videoAudioSettings() -> [String: Any]? {
+        session.outputs.contains(audioData)
+            ? audioData.recommendedAudioSettingsForAssetWriter(writingTo: VideoLog.fileType) as? [String: Any] : nil
+    }
+
+    private func noteDrop(at time: CMTime, _ reason: String) {
+        if videoDrops.count < 100 { videoDrops.append((time, reason)) }
+    }
+
+    /// Describes one packed Bayer frame, using the calibration the camera attached to it.
+    private func videoRecipe(for pixels: CVPixelBuffer, rotation: Double) -> VideoRecipe {
+        let attachments = BayerAttachments(buffer: pixels)
+        let sensorWidth = CVPixelBufferGetWidth(pixels), sensorHeight = CVPixelBufferGetHeight(pixels)
+        let size = VideoRecipe.encodedSize(sensorWidth: sensorWidth, sensorHeight: sensorHeight)
+        return VideoRecipe(width: size.width, height: size.height, sensorWidth: sensorWidth, sensorHeight: sensorHeight,
+                           bayerPattern: attachments.pattern, blackLevel: attachments.black,
+                           whiteLevel: attachments.white, whiteBalanceRed: attachments.red,
+                           whiteBalanceBlue: attachments.blue, whiteBalanceCCT: attachments.cct,
+                           colorMatrix: attachments.matrix, gainFactor: attachments.gain,
+                           rotation: rotation, mirrored: videoMirrored ? true : nil, frameRate: VideoLog.frameRate)
+    }
+
+    /// Draws a viewfinder frame while not recording. The first frame of each size also runs
+    /// the recording kernel once, so starting a recording doesn't wait for it.
+    private func previewRawFrame(_ pixels: CVPixelBuffer) {
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        guard CVPixelBufferGetPixelFormatType(pixels) == VideoLog.bayerPixelFormat,
+              CVPixelBufferGetBytesPerRow(pixels) >= width * 3 / 2 else { return }
+        let first = videoSensorSize.map { $0.width != width || $0.height != height } ?? true
+        if first {
+            videoSensorSize = (width, height)
+            if videoEncoder == nil { videoEncoder = try? BayerBinningEncoder() }
+        }
+        guard let videoEncoder, CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return }
+        let recipe = videoRecipe(for: pixels, rotation: 0)
+        var scratch: CVPixelBuffer?
+        if first {
+            CVPixelBufferCreate(nil, recipe.width, recipe.height, VideoLog.pixelFormat, [
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ] as CFDictionary, &scratch)
+        }
+        let image = bayerPreview.buffer(for: recipe)
+        guard (try? videoEncoder.encode(raw: base, rowBytes: CVPixelBufferGetBytesPerRow(pixels), rows: height,
+                                        recipe: recipe, into: scratch, preview: image)) != nil, let image else { return }
+        bayerPreview.show(image)
+    }
+
     /// Runs on `videoQueue` for each packed Bayer frame.
     private func recordRawFrame(_ sampleBuffer: CMSampleBuffer) {
+        if videoTarget == nil, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) { previewRawFrame(pixels); return }
         guard let target = videoTarget, videoError == nil, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // Frames that queued up while the encoder opened came before the take.
+        guard time >= videoStart else { return }
         do {
-            if videoWriter == nil {
+            if videoRecipe == nil {
                 guard CVPixelBufferGetPixelFormatType(pixels) == VideoLog.bayerPixelFormat else {
                     throw FilmError.message("The camera did not deliver packed Bayer frames.")
                 }
-                let attachments = BayerAttachments(buffer: pixels)
-                let sensorWidth = CVPixelBufferGetWidth(pixels), sensorHeight = CVPixelBufferGetHeight(pixels)
-                let size = VideoRecipe.encodedSize(sensorWidth: sensorWidth, sensorHeight: sensorHeight)
-                let recipe = VideoRecipe(width: size.width, height: size.height, sensorWidth: sensorWidth, sensorHeight: sensorHeight,
-                                         bayerPattern: attachments.pattern, blackLevel: attachments.black,
-                                         whiteLevel: attachments.white, whiteBalanceRed: attachments.red,
-                                         whiteBalanceBlue: attachments.blue, whiteBalanceCCT: attachments.cct,
-                                         colorMatrix: attachments.matrix, gainFactor: attachments.gain,
-                                         rotation: videoRotation, frameRate: VideoLog.frameRate)
-                let audio = session.outputs.contains(audioData)
-                    ? audioData.recommendedAudioSettingsForAssetWriter(writingTo: VideoLog.fileType) as? [String: Any] : nil
+                let recipe = videoRecipe(for: pixels, rotation: videoRotation)
+                let sensorWidth = recipe.sensorWidth, sensorHeight = recipe.sensorHeight
                 videoRecipeRowBytes = CVPixelBufferGetBytesPerRow(pixels)
                 if videoEncoder == nil { videoEncoder = try BayerBinningEncoder() }
-                videoWriter = try BayerVideoWriter(url: target, width: size.width, height: size.height, audioSettings: audio)
+                // The writer is normally ready; the size differs only if the format changed since the last preview frame.
+                if videoWriter == nil || videoSensorSize.map({ $0.width != sensorWidth || $0.height != sensorHeight }) ?? true {
+                    videoWriter?.cancel()
+                    try? FileManager.default.removeItem(at: target)
+                    videoWriter = try BayerVideoWriter(url: target, width: recipe.width, height: recipe.height, audioSettings: videoAudioSettings())
+                    videoSensorSize = (sensorWidth, sensorHeight)
+                }
                 videoRecipe = recipe
                 videoRecipe?.rawRowBytes = videoRecipeRowBytes
             }
@@ -573,15 +707,17 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     .write(to: target.deletingLastPathComponent().appending(path: "raw-frame.bin"))
             }
             #endif
+            let image = bayerPreview.buffer(for: recipe)
             let accepted = try writer.appendVideo(at: time) { output in
-                try encoder.encode(raw: base, rowBytes: rowBytes, rows: rows, recipe: recipe, into: output)
+                try encoder.encode(raw: base, rowBytes: rowBytes, rows: rows, recipe: recipe, into: output, preview: image)
             }
+            if accepted, let image { bayerPreview.show(image) }
             if accepted, videoFirstHostTime == nil {
                 let host = CMClockGetHostTimeClock()
                 let hostTime = session.synchronizationClock.map { CMSyncConvertTime(time, from: $0, to: host) } ?? time
                 if hostTime.isNumeric { videoFirstHostTime = hostTime.seconds }
             }
-            if !accepted { lateFrames += 1 }
+            if !accepted { lateFrames += 1; noteDrop(at: time, "encoder busy") }
         } catch {
             videoError = error
         }
@@ -658,7 +794,12 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output === rawVideo, videoTarget != nil { droppedFrames += 1 }
+        if output === rawVideo, videoTarget != nil, videoRecipe != nil,
+           CMSampleBufferGetPresentationTimeStamp(sampleBuffer) >= videoStart {
+            droppedFrames += 1
+            let reason = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason, attachmentModeOut: nil) as? String
+            noteDrop(at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), reason ?? "camera")
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
@@ -850,7 +991,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                     }
                     if connection.isVideoMirroringSupported {
                         connection.automaticallyAdjustsVideoMirroring = false
-                        connection.isVideoMirrored = device.position == .front && input == .heic
+                        // A DNG keeps its sensor data and records the mirroring in its orientation tag.
+                        connection.isVideoMirrored = device.position == .front
                     }
                 }
                 let gains = device.deviceWhiteBalanceGains
@@ -979,6 +1121,18 @@ private final class VideoMotionRecorder: @unchecked Sendable {
         operations.maxConcurrentOperationCount = 1
         operations.qualityOfService = .userInitiated
     }
+
+    /// Runs the gyroscope without recording, so its first readings don't arrive late.
+    func warm() {
+        lock.lock()
+        generation += 1
+        lock.unlock()
+        guard manager.isGyroAvailable, !manager.isGyroActive else { return }
+        manager.gyroUpdateInterval = 0.01
+        manager.startGyroUpdates(to: operations) { _, _ in }
+    }
+
+    func idle() { manager.stopGyroUpdates() }
 
     func start() {
         manager.stopGyroUpdates()

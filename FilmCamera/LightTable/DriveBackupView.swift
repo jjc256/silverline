@@ -64,7 +64,7 @@ struct DriveBackupView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if localFrames.contains(where: \.scanArchived) {
-                        Text("Developments archived in Photos include their local thumbnails in the backup.")
+                        Text("Developments removed with Free up space include only their thumbnails in this backup.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Button(selectingLocal ? "Back up selected frames" : "Back up all frames", systemImage: "arrow.up.to.line") { backUp() }
