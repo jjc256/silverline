@@ -362,6 +362,18 @@ import simd
               simd_length(rotation - SIMD3(0.03, -0.06, 0.075)) < 0.0001 else {
             throw FilmError.message("Gyroscope timestamp integration failed.")
         }
+        // A steady pan with a little parallax. A close subject captures the image match for five
+        // frames, and three later matches are missing. Neither may disturb the measured motion.
+        let turning = [VideoPose?](repeating: VideoPose(x: 4, y: -1, angle: 0.002), count: 40)
+        var matches = [VideoPose?](repeating: VideoPose(x: 4.8, y: -1.2, angle: 0.003), count: 40)
+        for i in 10..<15 { matches[i] = VideoPose(x: -9, y: 7, angle: 0.07) }
+        for i in 25..<28 { matches[i] = nil }
+        let fused = VideoStabilization.fuse(gyro: turning, visual: matches, times: (1...40).map { Double($0) / 24 }, size: size)
+        guard fused.allSatisfy({ pose in pose.map { hypot($0.x - 4.8, $0.y + 1.2) < 0.3 && abs($0.angle - 0.002) < 0.0001 } ?? false }),
+              VideoStabilization.fuse(gyro: [nil], visual: [VideoPose(x: 3)], times: [0], size: size)[0]?.x == 3,
+              VideoStabilization.fuse(gyro: [nil], visual: [nil], times: [0], size: size)[0] == nil else {
+            throw FilmError.message("A bad image match disturbed the camera motion.")
+        }
         let path = (0..<100).map { i in VideoPose(x: Double(i) * 0.2 + (i % 2 == 0 ? 8 : -8)) }
         let stabilized = VideoStabilization.smooth(path: path, times: (0..<100).map { Double($0) / 24 },
                                                   sections: Array(repeating: 0, count: 100), size: size,

@@ -653,6 +653,8 @@ struct VideoGyroSample: Codable, Sendable {
 struct VideoGyroTrack: Codable, Sendable {
     let horizontalFieldOfView: Double
     let samples: [VideoGyroSample]
+    /// How long before its timestamp a frame matches the gyroscope, measured on iPhone 17 Pro recordings.
+    static let frameLead = 0.012
 
     /// Trapezoidal integration between adjacent video presentation timestamps.
     func rotation(from start: Double, to end: Double) -> SIMD3<Double>? {
@@ -688,7 +690,7 @@ struct VideoGyroTrack: Codable, Sendable {
     /// Project small camera rotations into the upright image's pixel axes.
     func alignment(from start: Double, to end: Double, recipe: VideoRecipe, zoom: Double, size: CGSize) -> VideoPose? {
         guard horizontalFieldOfView > 10, horizontalFieldOfView < 170,
-              let angular = rotation(from: start, to: end) else { return nil }
+              let angular = rotation(from: start - Self.frameLead, to: end - Self.frameLead) else { return nil }
         // Rear sensors sit sideways in the phone; the front one is upright and faces the viewer.
         let front = recipe.mirrored == true
         let upright: Double = recipe.sensorHeight > recipe.sensorWidth ? 0 : 90
@@ -800,6 +802,35 @@ struct VideoStabilization: Sendable {
         return .init(poses: corrections, zoom: zoom, proxySize: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
     }
 
+    /// Combine gyroscope and image motion. The gyroscope alone measures how the camera turned.
+    /// The image adds the shift caused by moving the camera, which the gyroscope can't see, but
+    /// it can also lock onto a subject passing close to the lens. Matches that contradict the
+    /// gyroscope are dropped, and the shift is steadied across neighboring frames, so one bad or
+    /// missing match doesn't jolt the picture.
+    static func fuse(gyro: [VideoPose?], visual: [VideoPose?], times: [Double], size: CGSize) -> [VideoPose?] {
+        let side = Double(max(size.width, size.height))
+        let shifts = gyro.indices.map { i -> SIMD2<Double>? in
+            guard let g = gyro[i], let v = visual[i], abs(v.angle - g.angle) < 0.02 else { return nil }
+            let shift = SIMD2(v.x - g.x, v.y - g.y)
+            return simd_length(shift) < side * 0.015 + 0.35 * hypot(g.x, g.y) ? shift : nil
+        }
+        return gyro.indices.map { i in
+            guard let g = gyro[i] else { return visual[i] }
+            let near = (max(0, i - 4)...min(gyro.count - 1, i + 4)).compactMap { j in shifts[j].map { (shift: $0, time: times[j]) } }
+            guard !near.isEmpty else { return g }
+            let middle = SIMD2(near.map(\.shift.x).sorted()[near.count / 2], near.map(\.shift.y).sorted()[near.count / 2])
+            // The small starting weight fades the shift out where no match can be trusted.
+            var sum = SIMD2<Double>.zero, weight = 0.02
+            for item in near {
+                let t = (item.time - times[i]) / 0.05, d = simd_length(item.shift - middle) / (side * 0.005)
+                let w = exp(-0.5 * t * t - 0.5 * d * d)
+                sum += item.shift * w
+                weight += w
+            }
+            return .init(x: g.x + sum.x / weight, y: g.y + sum.y / weight, angle: g.angle)
+        }
+    }
+
     /// Decode only small log-luma proxies in a separate prepass. Avoid allocating
     /// the full RGB scene or developing any emulsion layers during analysis.
     static func analyze(movie: URL, recipe: VideoRecipe, digitalZoom: Double, frameLimit: Int,
@@ -815,11 +846,12 @@ struct VideoStabilization: Sendable {
         defer { reader.cancelReading() }
         let context = CIContext(options: [.cacheIntermediates: false])
         var previous: CGImage?
-        var path: [VideoPose] = [], times: [Double] = [], sections: [Int] = []
-        var section = 0, gyroFrames = 0, imageFrames = 0
+        // Motion from each frame to the one before it, so these start at the second frame.
+        var gyros: [VideoPose?] = [], visuals: [VideoPose?] = [], times: [Double] = []
+        var gyroFrames = 0, imageFrames = 0
         var size = CGSize.zero
         var start: Double?
-        while path.count < frameLimit, let sample = output.copyNextSampleBuffer() {
+        while times.count < frameLimit, let sample = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
             let timestamp = CMSampleBufferGetPresentationTimeStamp(sample).seconds
@@ -829,43 +861,31 @@ struct VideoStabilization: Sendable {
                 throw FilmError.message("Could not analyze a video frame.")
             }
             size = .init(width: image.width, height: image.height)
-            if let previous, let previousTime = times.last, let previousPose = path.last {
+            if let previous, let previousTime = times.last {
                 let gyro = recipe.motion?.alignment(from: previousTime, to: time, recipe: recipe, zoom: digitalZoom, size: size)
                 let visual = autoreleasepool { imageAlignment(current: image, previous: previous, prior: gyro) }
-                let alignment: VideoPose?
-                if let gyro, let visual {
-                    // Image translation includes parallax that angular motion cannot see.
-                    // Gyro roll and image roll complement one another on low-detail frames.
-                    let close = hypot(gyro.x - visual.x, gyro.y - visual.y) < Double(min(size.width, size.height)) * 0.10
-                    let gyroWeight = close ? 0.25 : 0.0
-                    alignment = .init(x: visual.x * (1 - gyroWeight) + gyro.x * gyroWeight,
-                                      y: visual.y * (1 - gyroWeight) + gyro.y * gyroWeight,
-                                      angle: visual.angle * 0.35 + gyro.angle * 0.65)
-                    gyroFrames += 1
-                    imageFrames += 1
-                } else if let gyro {
-                    alignment = gyro
-                    gyroFrames += 1
-                } else if let visual {
-                    alignment = visual
-                    imageFrames += 1
-                } else { alignment = nil }
-                if let alignment, hypot(alignment.x, alignment.y) < max(size.width, size.height) * 0.25,
-                   abs(alignment.angle) < 0.35 {
-                    path.append(alignment.followed(by: previousPose))
-                } else {
-                    // Shot cuts and untrackable motion start a new independent path.
-                    section += 1
-                    path.append(.zero)
-                }
-            } else { path.append(.zero) }
+                if gyro != nil { gyroFrames += 1 }
+                if visual != nil { imageFrames += 1 }
+                gyros.append(gyro)
+                visuals.append(visual)
+            }
             times.append(time)
-            sections.append(section)
             previous = image
-            if path.count % 8 == 0 { await progress(path.count) }
+            if times.count % 8 == 0 { await progress(times.count) }
         }
         if reader.status == .failed { throw reader.error ?? FilmError.message("Video motion analysis stopped early.") }
-        guard path.count > 1, size.width > 0, size.height > 0 else { return nil }
+        guard times.count > 1, size.width > 0, size.height > 0 else { return nil }
+        var path = [VideoPose.zero], sections = [0]
+        for alignment in fuse(gyro: gyros, visual: visuals, times: Array(times.dropFirst()), size: size) {
+            if let alignment, hypot(alignment.x, alignment.y) < max(size.width, size.height) * 0.25, abs(alignment.angle) < 0.35 {
+                path.append(alignment.followed(by: path[path.count - 1]))
+                sections.append(sections[sections.count - 1])
+            } else {
+                // Shot cuts and untrackable motion start a new independent path.
+                path.append(.zero)
+                sections.append(sections[sections.count - 1] + 1)
+            }
+        }
         return smooth(path: path, times: times, sections: sections, size: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
     }
 
