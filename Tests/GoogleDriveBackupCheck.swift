@@ -3,7 +3,7 @@ import Foundation
 /// Runs the Google Drive backup and restore logic against an in-memory Drive that
 /// answers the same queries and reports SHA-256 checksums like the Drive v3 API.
 actor FakeDrive: DriveStore {
-    struct Item { var file: DriveFile; var parent: String?; var data: Data }
+    struct Item { var file: DriveFile; var parent: String?; var data: Data; var trashed = false }
     private var items: [String: Item] = [:]
     private var next = 0
     var uploads = 0
@@ -19,8 +19,9 @@ actor FakeDrive: DriveStore {
             return String(query[range])
         }
         let key = capture("key='([^']+)'"), value = capture("value='([^']+)'"), parent = capture("'([^']+)' in parents")
+        let trashed = query.contains("trashed = true")
         return items.values.filter { item in
-            (key == nil || item.file.appProperties?[key!] == value) && (parent == nil || item.parent == parent)
+            item.trashed == trashed && (key == nil || item.file.appProperties?[key!] == value) && (parent == nil || item.parent == parent)
         }.map(\.file).sorted { $0.id < $1.id }
     }
 
@@ -61,6 +62,23 @@ actor FakeDrive: DriveStore {
     var deletes = 0
     func delete(id: String) async throws { deletes += 1; items[id] = nil }
     func deleteCount() -> Int { deletes }
+    /// Fails after this many more trash changes, as if the connection dropped.
+    var trashChangesLeft = Int.max
+    func limitTrashChanges(_ count: Int) { trashChangesLeft = count }
+    func setTrashed(_ trashed: Bool, id: String, properties: [String: String?]) async throws {
+        guard trashChangesLeft > 0 else { throw FilmError.message("The connection dropped.") }
+        trashChangesLeft -= 1
+        guard let item = items[id] else {
+            if trashed { return }
+            throw FilmError.message("A Google Drive backup file is missing or inaccessible.")
+        }
+        var merged = item.file.appProperties ?? [:]
+        for (key, value) in properties { merged[key] = value }
+        let old = item.file
+        let file = DriveFile(id: old.id, name: old.name, mimeType: old.mimeType, size: old.size, sha256Checksum: old.sha256Checksum,
+                             appProperties: merged, createdTime: old.createdTime)
+        items[id] = Item(file: file, parent: item.parent, data: item.data, trashed: trashed)
+    }
     func count() -> Int { items.count }
     /// Makes every stored file look a week old, as if uploaded long ago.
     func age() {
@@ -324,15 +342,54 @@ actor FakeDrive: DriveStore {
         precondition((collected.blobs[oldScanSHA] == nil) == !stillUsed && collected.versions.allSatisfy(\.complete),
                      "The old scan was collected wrongly (still used by another frame: \(stillUsed)).")
 
-        // Deleting a frame everywhere removes its versions and files no other frame uses.
+        // Deleting a frame everywhere trashes its versions and files no other frame uses.
         if frames.count > 1 {
             let doomed = prepared[1].header.frameID
+            let deletesBefore = await drive.deleteCount()
             _ = try await service.deleteFrame(doomed, in: collected)
             guard let remaining = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
             precondition(!remaining.versions.contains { $0.header.frameID == doomed } && remaining.versions.allSatisfy(\.complete),
                          "Deleting one frame damaged another.")
             let shared = Set(remaining.versions.flatMap { $0.header.entries.map(\.sha256) })
             precondition(remaining.blobs.keys.allSatisfy(shared.contains), "Deleting a frame left its files behind.")
+            let deletesAfter = await drive.deleteCount()
+            precondition(deletesAfter == deletesBefore, "Deleting a frame skipped the trash.")
+
+            // The trash lists it with its date. Recovery that stops partway loses nothing, even
+            // when cleanup runs before it is repeated, and then restores every byte.
+            let trash = try await service.trash(in: remaining)
+            guard let gone = trash.library.latest[doomed] else { throw FilmError.message("The deleted frame is not in the trash.") }
+            precondition(trash.library.versions.count == 1 && trash.deletedAt[gone.id] != nil, "The trash listing is wrong.")
+            await drive.limitTrashChanges(1)
+            do {
+                _ = try await service.recover(gone, from: trash, in: remaining)
+                preconditionFailure("A dropped connection went unnoticed.")
+            } catch {}
+            await drive.limitTrashChanges(.max)
+            guard let partial = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+            let (tidied, _) = try await service.collectGarbage(in: partial)
+            let trashAgain = try await service.trash(in: tidied)
+            guard let still = trashAgain.library.latest[doomed] else { throw FilmError.message("Cleanup destroyed a frame in the trash.") }
+            _ = try await service.recover(still, from: trashAgain, in: tidied)
+            guard let recovered = try await service.library(create: false), let returned = recovered.latest[doomed] else {
+                throw FilmError.message("The recovered frame is missing.")
+            }
+            precondition(returned.header.fingerprint == prepared[1].header.fingerprint, "Recovery changed the backup.")
+            let emptied = try await service.trash(in: recovered)
+            precondition(emptied.library.latest[doomed] == nil, "A recovered frame is still listed as deleted.")
+            let recoveredStage = local.appending(path: ".drive-restore-\(UUID().uuidString)")
+            _ = try await service.restore(returned, in: recovered, to: recoveredStage)
+            try manager.removeItem(at: recoveredStage)
+            // An interrupted delete leaves the record in place, so it can be repeated.
+            await drive.limitTrashChanges(1)
+            do {
+                _ = try await service.deleteFrame(doomed, in: recovered)
+                preconditionFailure("A dropped connection went unnoticed.")
+            } catch {}
+            await drive.limitTrashChanges(.max)
+            guard let halfDeleted = try await service.library(create: false) else { throw FilmError.message("Backups vanished.") }
+            precondition(halfDeleted.versions.contains { $0.header.frameID == doomed }, "An interrupted delete hid the frame.")
+            _ = try await service.deleteFrame(doomed, in: recovered)
         }
 
         // A frame whose content object goes missing is reported incomplete and cannot restore.
@@ -357,6 +414,6 @@ actor FakeDrive: DriveStore {
         precondition(committed?.versions.isEmpty == true, "Committed a version after a failed upload.")
 
         print("Peak parallel uploads: \(peak)")
-        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, digest cache, remove from iPhone and download, Drive-only placeholders, guarded cleanup, delete everywhere, missing-object detection, and corrupt-upload rejection.")
+        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, digest cache, remove from iPhone and download, Drive-only placeholders, guarded cleanup, delete everywhere, recovery from the trash, missing-object detection, and corrupt-upload rejection.")
     }
 }

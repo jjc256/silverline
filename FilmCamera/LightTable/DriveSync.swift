@@ -111,6 +111,11 @@ enum FrameSync: Equatable, Sendable {
     private var manualCellular: Bool?
     private var debounce: Task<Void, Never>?
     private var deleted: Set<UUID>
+    /// Recovering takes a frame's files out of the trash before its record, and cleanup would
+    /// see those files as unused. So cleanup waits, and only trusts a listing read since the
+    /// last recovery. `recoveries` counts both starts and ends.
+    private var recovering = false, collecting = false
+    private var recoveries = 0, listedAt = 0
     private let monitor = NWPathMonitor()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var service: (account: String, backup: DriveFrameBackup)?
@@ -280,12 +285,14 @@ enum FrameSync: Equatable, Sendable {
             if refreshed {
                 refresh = false
                 reading = (0, 0)
+                let epoch = recoveries
                 let loaded = try await backup.library(create: true) { done, total in
                     await MainActor.run { self.reading = (done, total) }
                 }
                 reading = nil
                 guard let loaded else { return }
                 snapshot = loaded
+                listedAt = epoch
                 lastRefresh = Date()
                 cloud = snapshot
                 await addPlaceholders(snapshot, backup: backup)
@@ -423,7 +430,9 @@ enum FrameSync: Equatable, Sendable {
     /// Runs after this pass's uploads have finished, so every file a backup is using is
     /// already recorded in a version and nothing in use can be collected.
     private func cleanUp(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async -> DriveLibrary {
-        defer { cleaning = nil }
+        guard !recovering, listedAt == recoveries else { return snapshot }
+        collecting = true
+        defer { cleaning = nil; collecting = false }
         return (try? await backup.collectGarbage(in: snapshot) { done, total in
             await MainActor.run { self.cleaning = (done, total) }
         })?.0 ?? snapshot
@@ -597,7 +606,7 @@ enum FrameSync: Equatable, Sendable {
         }
     }
 
-    /// Deletes frames from the iPhone and every backed-up version from Drive.
+    /// Deletes frames from the iPhone and moves every backed-up version to Drive's trash.
     func deleteEverywhere(_ ids: [UUID]) async {
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
         for id in ids {
@@ -613,6 +622,63 @@ enum FrameSync: Equatable, Sendable {
         }
     }
 
+    /// A deleted frame that is still in Drive's trash.
+    struct DeletedFrame: Identifiable {
+        let version: DriveFrameVersion
+        let deletedAt: Date?
+        var id: UUID { version.header.frameID }
+        /// Whole days until Drive removes it for good, if Silverline knows when it was deleted.
+        var daysLeft: Int? {
+            guard let deletedAt else { return nil }
+            let passed = Int(Date().timeIntervalSince(deletedAt) / 86_400)
+            return max(0, DriveFrameBackup.trashDays - passed)
+        }
+    }
+
+    /// Frames in Drive's trash whose files are all still there, most recently deleted first.
+    func recentlyDeleted() async throws -> [DeletedFrame] {
+        guard let backup = backup() else { throw FilmError.message("Sign in to Google Drive first.") }
+        guard let snapshot = try await backup.library(create: false) else { return [] }
+        let trash = try await backup.trash(in: snapshot)
+        let frames = trash.library.latest.values.map { DeletedFrame(version: $0, deletedAt: trash.deletedAt[$0.id]) }
+        return frames.sorted { ($0.deletedAt ?? $0.version.header.date) > ($1.deletedAt ?? $1.version.header.date) }
+    }
+
+    /// Takes frames out of Drive's trash and shows them in the Light Table again, as frames
+    /// that download when opened. Returns the frames recovered and any errors.
+    func recover(_ ids: [UUID]) async -> (recovered: [UUID], errors: [String]) {
+        guard let backup = backup() else { return ([], ["Sign in to Google Drive first."]) }
+        guard !recovering else { return ([], ["Another recovery is in progress."]) }
+        recovering = true
+        recoveries += 1
+        defer {
+            recovering = false
+            recoveries += 1
+            kick(after: .zero, refresh: true)
+        }
+        while collecting { try? await Task.sleep(for: .milliseconds(200)) }
+        var recovered: [UUID] = [], errors: [String] = []
+        do {
+            guard var snapshot = try await backup.library(create: false) else { return ([], ["No backups found."]) }
+            let trash = try await backup.trash(in: snapshot)
+            let latest = trash.library.latest
+            for id in ids {
+                guard let version = latest[id] else { errors.append("A frame is no longer in Google Drive's trash."); continue }
+                do {
+                    snapshot = try await backup.recover(version, from: trash, in: snapshot)
+                    forget(deleted: id)
+                    recovered.append(id)
+                    // If this fails, the next sync pass adds the frame.
+                    if let record = try? await backup.record(version, in: snapshot) {
+                        try? library.addDrivePlaceholder(record, version: version.id, thumbnail: version.header.thumbnail)
+                    }
+                } catch { errors.append(error.localizedDescription) }
+            }
+            cloud = snapshot
+        } catch { errors.append(error.localizedDescription) }
+        return (recovered, errors)
+    }
+
     /// The Drive listing in memory, read once if there is none yet.
     private func currentLibrary(_ backup: DriveFrameBackup) async throws -> DriveLibrary? {
         if let cloud { return cloud }
@@ -624,6 +690,11 @@ enum FrameSync: Equatable, Sendable {
 
     private func remember(deleted id: UUID) {
         deleted.insert(id)
+        UserDefaults.standard.set(deleted.map(\.uuidString), forKey: Keys.deleted)
+    }
+
+    private func forget(deleted id: UUID) {
+        deleted.remove(id)
         UserDefaults.standard.set(deleted.map(\.uuidString), forKey: Keys.deleted)
     }
 

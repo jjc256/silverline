@@ -1389,7 +1389,7 @@ private struct LightTable: View {
             }
         } message: {
             if sync.signedIn && deletion.contains(where: { sync.inDrive($0) }) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere removes the frame from Silverline and moves its backup to Google Drive's trash. For \(DriveFrameBackup.trashDays) days you can bring it back from Recently deleted in Google Drive backup, as it was last backed up. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else if deletion.contains(where: isDriveOnly) {
                 Text("Sign in to Google Drive to delete frames that are stored there.")
             } else {
@@ -1800,7 +1800,7 @@ private struct FrameView: View {
             }
         } message: {
             if sync.signedIn && sync.inDrive(id) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere removes the frame from Silverline and moves its backup to Google Drive's trash. For \(DriveFrameBackup.trashDays) days you can bring it back from Recently deleted in Google Drive backup, as it was last backed up. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else {
                 Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
             }

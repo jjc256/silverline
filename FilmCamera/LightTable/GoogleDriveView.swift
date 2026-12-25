@@ -50,6 +50,7 @@ struct GoogleDriveView: View {
                     }
                     Section("Restore") {
                         NavigationLink("Browse backups") { DriveBackupBrowser(library: library) }
+                        NavigationLink("Recently deleted") { RecentlyDeletedView() }
                     }
                 }
                 Section {
@@ -181,6 +182,99 @@ struct DriveBackupBrowser: View {
             restoring = nil
             selected = []
             status = "Restored \(restored) frames." + (errors.first.map { " \(errors.count) failed: \($0)" } ?? "")
+        }
+    }
+}
+
+/// Frames deleted everywhere that are still in Google Drive's trash.
+struct RecentlyDeletedView: View {
+    @Environment(DriveSync.self) private var sync
+    @State private var frames: [DriveSync.DeletedFrame]?
+    @State private var selected: Set<UUID> = []
+    @State private var recovering = false
+    @State private var status: String?
+
+    var body: some View {
+        List {
+            Section {} footer: {
+                Text("Google Drive keeps deleted frames in its trash for \(DriveFrameBackup.trashDays) days, unless you empty it. They count toward your Drive storage until then. Recovered frames return to the Light Table and download when you open them.")
+            }
+            if let frames {
+                if frames.isEmpty { Text("No deleted frames.").foregroundStyle(.secondary) }
+                ForEach(frames) { row($0) }
+            } else if status == nil {
+                HStack { ProgressView(); Text("Reading the trash…").foregroundStyle(.secondary) }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 8) {
+                if recovering {
+                    HStack { ProgressView(); Text("Recovering…") }
+                } else {
+                    if let status { Text(status).font(.subheadline) }
+                    if !selected.isEmpty {
+                        Button { recover() } label: {
+                            Label("Recover \(selected.count)", systemImage: "arrow.uturn.backward").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+            .padding()
+            .background(.bar)
+            .opacity(recovering || status != nil || !selected.isEmpty ? 1 : 0)
+        }
+        .navigationTitle("Recently Deleted")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { if !recovering { status = nil; await load() } }
+    }
+
+    private func row(_ frame: DriveSync.DeletedFrame) -> some View {
+        let header = frame.version.header
+        return Button {
+            status = nil
+            if !selected.insert(frame.id).inserted { selected.remove(frame.id) }
+        } label: {
+            HStack(spacing: 10) {
+                if let data = header.thumbnail, let preview = UIImage(data: data) {
+                    Image(uiImage: preview).resizable().scaledToFill().frame(width: 58, height: 58).clipped().cornerRadius(5)
+                } else { Image(systemName: header.input == .video ? "video" : "film").frame(width: 58, height: 58) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(header.stock)
+                    Text(header.date.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                    if let days = frame.daysLeft {
+                        Text(days == 1 ? "About 1 day left" : "About \(days) days left").font(.caption2)
+                    }
+                }.foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: selected.contains(frame.id) ? "checkmark.circle.fill" : "circle")
+            }
+        }
+        .disabled(recovering)
+    }
+
+    private func load() async {
+        do {
+            let found = try await sync.recentlyDeleted()
+            frames = found
+            selected.formIntersection(found.map(\.id))
+        } catch is CancellationError {
+        } catch { status = error.localizedDescription }
+    }
+
+    private func recover() {
+        let ids = Array(selected)
+        recovering = true
+        status = nil
+        Task {
+            let result = await sync.recover(ids)
+            frames?.removeAll { result.recovered.contains($0.id) }
+            selected = []
+            recovering = false
+            let count = result.recovered.count
+            let summary = "Recovered \(count) \(count == 1 ? "frame" : "frames")."
+            status = result.errors.first.map { "\(summary) \(result.errors.count) failed: \($0)" } ?? summary
         }
     }
 }

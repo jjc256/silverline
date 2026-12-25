@@ -45,6 +45,14 @@ struct DriveLibrary: Sendable {
     }
 }
 
+/// Deleted frames whose files are still in Drive's trash.
+struct DriveTrash: Sendable {
+    /// Trashed versions and files. A version is complete if every file is in the trash or still in use.
+    let library: DriveLibrary
+    /// When Silverline trashed each version, by its Drive file ID.
+    let deletedAt: [String: Date]
+}
+
 /// The token is supplied by Google Sign-In. This protocol also permits a local
 /// deterministic test of the complete backup/restore flow without an account.
 protocol DriveStore: Sendable {
@@ -52,7 +60,10 @@ protocol DriveStore: Sendable {
     func createFolder(name: String, parent: String?, properties: [String: String]) async throws -> DriveFile
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile
     func download(id: String, to destination: URL) async throws
+    /// Removes a file for good, skipping the trash.
     func delete(id: String) async throws
+    /// Moves a file into or out of Drive's trash and updates its properties; nil removes one.
+    func setTrashed(_ trashed: Bool, id: String, properties: [String: String?]) async throws
 }
 
 extension DriveLibrary {
@@ -237,6 +248,16 @@ actor GoogleDriveAPI: DriveStore {
         _ = try checked(response, data: data, allowed: [200, 204, 404])
     }
 
+    func setTrashed(_ trashed: Bool, id: String, properties: [String: String?]) async throws {
+        struct Change: Encodable { let trashed: Bool; let appProperties: [String: String?] }
+        var req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["fields": "id"]), method: "PATCH")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Change(trashed: trashed, appProperties: properties))
+        let (data, response) = try await session.data(for: req)
+        // A file already gone counts as trashed, but can't be brought back.
+        _ = try checked(response, data: data, allowed: trashed ? [200, 404] : [200])
+    }
+
     func download(id: String, to destination: URL) async throws {
         let req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"]))
         let (temporary, response) = try await session.download(for: req)
@@ -285,7 +306,9 @@ actor DriveFrameBackup {
     private let rootKind = "root-v1", dataKind = "data-v1", blobKind = "blob-v1", frameKind = "frame-v1"
 
     private func property(_ kind: String) -> String { "appProperties has { key='\(tag)' and value='\(kind)' }" }
-    private func children(_ id: String, kind: String) -> String { "trashed = false and '\(id)' in parents and \(property(kind))" }
+    private func children(_ id: String, kind: String, trashed: Bool = false) -> String {
+        "trashed = \(trashed) and '\(id)' in parents and \(property(kind))"
+    }
     private func ordered(_ files: [DriveFile]) -> [DriveFile] { files.sorted { $0.id < $1.id } }
 
     /// A read-only browse does not create anything in the user's Drive. The first
@@ -303,6 +326,25 @@ actor DriveFrameBackup {
         else { return nil }
         async let objectList = store.list(query: children(dataFolder.id, kind: blobKind))
         let listed = try await store.list(query: children(root.id, kind: frameKind))
+        let manifests = try await self.manifests(listed, progress: progress)
+        let objects = try await objectList
+        let blobs = Self.blobs(objects)
+        var library = DriveLibrary(root: root.id, dataFolder: dataFolder.id, blobs: blobs, versions: [])
+        library.unreadable = listed.count - manifests.count
+        for (file, manifest) in manifests {
+            let complete = manifest.header.entries.allSatisfy { library.blob(for: $0, preferred: manifest.blobs[$0.sha256]) != nil }
+            library.versions.append(DriveFrameVersion(id: file.id, manifest: manifest, complete: complete))
+        }
+        library.versions.sort { $0.header.date == $1.header.date ? $0.manifest.backedUpAt > $1.manifest.backedUpAt : $0.header.date > $1.header.date }
+        return library
+    }
+
+    private static func blobs(_ objects: [DriveFile]) -> [String: [DriveFile]] {
+        Dictionary(grouping: objects.filter { $0.appProperties?["sha256"] != nil }) { $0.appProperties!["sha256"]! }
+    }
+
+    /// Reads version records, from the cache where possible. Unreadable ones are left out.
+    private func manifests(_ listed: [DriveFile], progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> [(DriveFile, DriveFrameManifest)] {
         let files = listed.filter { $0.size.flatMap(Int64.init).map { $0 > 0 && $0 <= 4 * 1024 * 1024 } ?? false }
         var manifests: [(DriveFile, DriveFrameManifest)] = []
         var fetch: [DriveFile] = []
@@ -334,16 +376,7 @@ actor DriveFrameBackup {
                 launch()
             }
         }
-        let objects = try await objectList
-        let blobs = Dictionary(grouping: objects.filter { $0.appProperties?["sha256"] != nil }) { $0.appProperties!["sha256"]! }
-        var library = DriveLibrary(root: root.id, dataFolder: dataFolder.id, blobs: blobs, versions: [])
-        library.unreadable = listed.count - manifests.count
-        for (file, manifest) in manifests {
-            let complete = manifest.header.entries.allSatisfy { library.blob(for: $0, preferred: manifest.blobs[$0.sha256]) != nil }
-            library.versions.append(DriveFrameVersion(id: file.id, manifest: manifest, complete: complete))
-        }
-        library.versions.sort { $0.header.date == $1.header.date ? $0.manifest.backedUpAt > $1.manifest.backedUpAt : $0.header.date > $1.header.date }
-        return library
+        return manifests
     }
 
     struct BackupResult: Sendable { let library: DriveLibrary; let filesUploaded: Int; let bytesUploaded: Int64; let skipped: Bool }
@@ -441,15 +474,25 @@ actor DriveFrameBackup {
 
     static let parallelDeletes = 8
 
-    /// Deletes Drive files several at a time; a file already gone counts as deleted.
+    /// Deletes Drive files for good, several at a time; a file already gone counts as deleted.
     private func deleteAll(_ ids: [String], progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws {
-        guard !ids.isEmpty else { return }
         let store = self.store
+        try await each(ids, progress: progress) { try await store.delete(id: $0) }
+    }
+
+    private func setAllTrashed(_ trashed: Bool, _ ids: [String]) async throws {
+        let store = self.store
+        try await each(ids) { try await store.setTrashed(trashed, id: $0, properties: [:]) }
+    }
+
+    private func each(_ ids: [String], progress: (@Sendable (Int, Int) async -> Void)? = nil,
+                      _ work: @escaping @Sendable (String) async throws -> Void) async throws {
+        guard !ids.isEmpty else { return }
         try await withThrowingTaskGroup(of: Void.self) { group in
             var pending = ids[...], done = 0
             func launch() {
                 guard let id = pending.popFirst() else { return }
-                group.addTask { try await store.delete(id: id) }
+                group.addTask { try await work(id) }
             }
             for _ in 0..<Self.parallelDeletes { launch() }
             while try await group.next() != nil {
@@ -460,43 +503,98 @@ actor DriveFrameBackup {
         }
     }
 
-    /// Deletes every version of a frame and the stored files no other version uses.
+    /// Records when a version was trashed; Drive only reports that for shared drives.
+    private static let deletedKey = "deletedAt"
+    /// Drive removes trashed files for good after this many days.
+    static let trashDays = 30
+
+    /// Moves every version of a frame to Drive's trash, with the stored files no other version
+    /// uses. The records go last, so an interrupted delete never leaves files that
+    /// `collectGarbage` would see as unused.
     func deleteFrame(_ id: UUID, in current: DriveLibrary) async throws -> DriveLibrary {
         var library = current
         let doomed = library.versions.filter { $0.header.frameID == id }
         let kept = library.versions.filter { $0.header.frameID != id }
-        let used = Set(kept.flatMap { $0.header.entries.map(\.sha256) })
+        // An unreadable version might use any file, so leave them all for a later cleanup.
+        if library.unreadable == 0 {
+            let used = Set(kept.flatMap { $0.header.entries.map(\.sha256) })
+            let unused = Set(doomed.flatMap { $0.header.entries.map(\.sha256) }).subtracting(used)
+            let files = unused.flatMap { library.blobs[$0] ?? [] }.map(\.id)
+            try await setAllTrashed(true, files)
+            for sha in unused { library.blobs[sha] = nil }
+        }
+        let now = Date().ISO8601Format()
         for version in doomed {
-            try await store.delete(id: version.id)
-            remove(version.id)
+            try await store.setTrashed(true, id: version.id, properties: [Self.deletedKey: now])
         }
         library.versions = kept
-        guard library.unreadable == 0 else { return library }
-        for sha in Set(doomed.flatMap { $0.header.entries.map(\.sha256) }) where !used.contains(sha) {
-            for object in library.blobs[sha] ?? [] { try await store.delete(id: object.id) }
-            library.blobs[sha] = nil
+        return library
+    }
+
+    /// Deleted frames that can still be recovered. Frames that are also in `current` are left out.
+    func trash(in current: DriveLibrary) async throws -> DriveTrash {
+        async let objectList = store.list(query: children(current.dataFolder, kind: blobKind, trashed: true))
+        let listed = try await store.list(query: children(current.root, kind: frameKind, trashed: true))
+        let manifests = try await self.manifests(listed)
+        let objects = try await objectList
+        var library = DriveLibrary(root: current.root, dataFolder: current.dataFolder, blobs: Self.blobs(objects), versions: [])
+        library.unreadable = listed.count - manifests.count
+        let live = Set(current.latest.keys)
+        var deletedAt: [String: Date] = [:]
+        for (file, manifest) in manifests where !live.contains(manifest.header.frameID) {
+            let complete = manifest.header.entries.allSatisfy { current.blob(for: $0) != nil || library.blob(for: $0) != nil }
+            library.versions.append(DriveFrameVersion(id: file.id, manifest: manifest, complete: complete))
+            if let text = file.appProperties?[Self.deletedKey], let date = try? Date(text, strategy: .iso8601) { deletedAt[file.id] = date }
         }
+        return DriveTrash(library: library, deletedAt: deletedAt)
+    }
+
+    /// Takes a deleted version and its files out of the trash. The record comes last, so a
+    /// recovery that stops partway can simply be repeated.
+    func recover(_ version: DriveFrameVersion, from trash: DriveTrash, in current: DriveLibrary) async throws -> DriveLibrary {
+        var library = current
+        var returning: [String: DriveFile] = [:]
+        for entry in version.header.entries where library.blob(for: entry) == nil {
+            guard let object = trash.library.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) else {
+                throw FilmError.message("Some of this frame's files are no longer in Google Drive's trash.")
+            }
+            returning[entry.sha256] = object
+        }
+        try await setAllTrashed(false, returning.values.map(\.id))
+        for (sha, object) in returning { library.blobs[sha, default: []].append(object) }
+        try await store.setTrashed(false, id: version.id, properties: [Self.deletedKey: nil])
+        library.versions.insert(DriveFrameVersion(id: version.id, manifest: version.manifest, complete: true), at: 0)
         return library
     }
 
     /// Deletes stored files no version refers to, such as files of replaced versions or
     /// uploads abandoned mid-frame. With a cutoff, only files created before it are deleted.
+    /// Files that a frame in the trash still needs go to the trash instead.
     func collectGarbage(in current: DriveLibrary, before cutoff: Date? = nil,
                         progress: (@Sendable (Int, Int) async -> Void)? = nil) async throws -> (DriveLibrary, Int64) {
         var library = current
         guard library.unreadable == 0 else { return (library, 0) }
         let used = Set(library.versions.flatMap { $0.header.entries.map(\.sha256) })
-        var doomed: [DriveFile] = []
+        var doomed: [(sha: String, file: DriveFile)] = []
         for (sha, objects) in library.blobs where !used.contains(sha) {
             var remaining: [DriveFile] = []
             for object in objects {
-                if cutoff == nil || object.createdTime.map({ $0 < cutoff! }) == true { doomed.append(object) }
+                if cutoff == nil || object.createdTime.map({ $0 < cutoff! }) == true { doomed.append((sha, object)) }
                 else { remaining.append(object) }
             }
             library.blobs[sha] = remaining.isEmpty ? nil : remaining
         }
-        try await deleteAll(doomed.map(\.id), progress: progress)
-        return (library, doomed.reduce(0) { $0 + ($1.size.flatMap(Int64.init) ?? 0) })
+        guard !doomed.isEmpty else { return (library, 0) }
+        let trashed = try await store.list(query: children(library.root, kind: frameKind, trashed: true))
+        let records = try await manifests(trashed)
+        let recoverable = Set(records.flatMap { $0.1.header.entries.map(\.sha256) })
+        // A trashed record that can't be read might need any of them.
+        let unsure = records.count != trashed.count
+        let spared = doomed.filter { unsure || recoverable.contains($0.sha) }.map(\.file.id)
+        let unneeded = doomed.filter { !unsure && !recoverable.contains($0.sha) }.map(\.file.id)
+        try await setAllTrashed(true, spared)
+        try await deleteAll(unneeded, progress: progress)
+        return (library, doomed.reduce(0) { $0 + ($1.file.size.flatMap(Int64.init) ?? 0) })
     }
 
     private func remove(_ versionID: String) {
