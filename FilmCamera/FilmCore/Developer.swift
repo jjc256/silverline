@@ -756,6 +756,8 @@ extension Developer {
                     report.stages["Stabilization crop"] = stabilization.zoom
                     report.stages["Gyroscope motion frames"] = Double(stabilization.gyroFrames)
                     report.stages["Image registration frames"] = Double(stabilization.imageFrames)
+                    if let lead = stabilization.lead { report.stages["Gyroscope lead milliseconds"] = lead * 1000 }
+                    if let readout = stabilization.readout { report.stages["Sensor readout milliseconds"] = readout * 1000 }
                 }
             }
             guard reader.startReading() else {

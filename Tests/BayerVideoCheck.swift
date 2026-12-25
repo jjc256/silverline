@@ -211,10 +211,10 @@ import simd
         var held = recipe
         held.rotation = 90
         held.motion = VideoGyroTrack(horizontalFieldOfView: 70, samples: (0...30).map { .init(time: Double($0) / 100, x: 0, y: 0.4, z: 0) })
-        let rearPose = held.motion?.alignment(from: 0.05, to: 0.1, recipe: held, zoom: 1, size: CGSize(width: 108, height: 192))
+        let rearTurn = held.motion?.turn(from: 0.05, to: 0.1, recipe: held)
         (held.sensorWidth, held.sensorHeight, held.rotation, held.mirrored) = (sensorHeight, sensorWidth, 0, true)
-        let selfiePose = held.motion?.alignment(from: 0.05, to: 0.1, recipe: held, zoom: 1, size: CGSize(width: 108, height: 192))
-        guard let rearPose, let selfiePose, rearPose.x < 0, abs(selfiePose.x + rearPose.x) < 1e-6, abs(selfiePose.y) < 1e-6 else {
+        let selfieTurn = held.motion?.turn(from: 0.05, to: 0.1, recipe: held)
+        guard let rearTurn, let selfieTurn, rearTurn.y > 0, abs(selfieTurn.y + rearTurn.y) < 1e-9, abs(selfieTurn.x) < 1e-9 else {
             throw FilmError.message("Selfie motion does not follow the phone.")
         }
 
@@ -422,18 +422,7 @@ import simd
               simd_length(rotation - SIMD3(0.03, -0.06, 0.075)) < 0.0001 else {
             throw FilmError.message("Gyroscope timestamp integration failed.")
         }
-        // A steady pan with a little parallax. A close subject captures the image match for five
-        // frames, and three later matches are missing. Neither may disturb the measured motion.
-        let turning = [VideoPose?](repeating: VideoPose(x: 4, y: -1, angle: 0.002), count: 40)
-        var matches = [VideoPose?](repeating: VideoPose(x: 4.8, y: -1.2, angle: 0.003), count: 40)
-        for i in 10..<15 { matches[i] = VideoPose(x: -9, y: 7, angle: 0.07) }
-        for i in 25..<28 { matches[i] = nil }
-        let fused = VideoStabilization.fuse(gyro: turning, visual: matches, times: (1...40).map { Double($0) / 24 }, size: size)
-        guard fused.allSatisfy({ pose in pose.map { hypot($0.x - 4.8, $0.y + 1.2) < 0.3 && abs($0.angle - 0.002) < 0.0001 } ?? false }),
-              VideoStabilization.fuse(gyro: [nil], visual: [VideoPose(x: 3)], times: [0], size: size)[0]?.x == 3,
-              VideoStabilization.fuse(gyro: [nil], visual: [nil], times: [0], size: size)[0] == nil else {
-            throw FilmError.message("A bad image match disturbed the camera motion.")
-        }
+        try checkPerspective()
         let path = (0..<100).map { i in VideoPose(x: Double(i) * 0.2 + (i % 2 == 0 ? 8 : -8)) }
         let stabilized = VideoStabilization.smooth(path: path, times: (0..<100).map { Double($0) / 24 },
                                                   sections: Array(repeating: 0, count: 100), size: size,
@@ -455,6 +444,112 @@ import simd
             throw FilmError.message("Stabilization exposed an empty edge.")
         }
         print("stabilization: known image motion recovered, gyro integration verified, shake reduced from", abs(before), "to", abs(after), "pixels")
+    }
+
+    /// Films distant points with a shaking camera that reads its rows one after another, moves its
+    /// lens to cancel part of the shake, and runs late against the gyroscope. Edges must end up as steady as the center.
+    private static func checkPerspective() throws {
+        let size = CGSize(width: 384, height: 216), frames = 96
+        let recipe = VideoRecipe(width: 2112, height: 1188, sensorWidth: 4224, sensorHeight: 3024, bayerPattern: 3,
+                                 blackLevel: 0, whiteLevel: 4095, whiteBalanceRed: 1, whiteBalanceBlue: 1, whiteBalanceCCT: nil,
+                                 colorMatrix: nil, gainFactor: 1, rotation: 90, frameRate: 24)
+        // Rows read across the picture's width when a sideways sensor is held upright.
+        var level = recipe
+        level.rotation = 0
+        func rate(_ t: Double) -> SIMD3<Double> {
+            SIMD3(0.10 * sin(19 * t) + 0.05 * sin(37 * t + 1), 0.12 * sin(23 * t + 2) + 0.05 * sin(41 * t), 0.05 * sin(17 * t + 3))
+        }
+        let times = (0..<frames).map { Double($0) / 24 }
+        let track = VideoGyroTrack(horizontalFieldOfView: 70, samples: (-20...420).map {
+            let t = Double($0) / 100, r = rate(t)
+            return .init(time: t, x: r.x, y: r.y, z: r.z)
+        })
+        for (held, trueLead, trueReadout, cancelled) in [(level, 0.012, 0.0, 0.0), (level, 0.020, 0.010, 0.0), (recipe, 0.012, -0.010, 0.0),
+                                                         (level, 0.012, 0.010, 0.7)] {
+            guard let lens = track.lens(recipe: held, zoom: 1, size: size) else { throw FilmError.message("No lens geometry.") }
+            // Integrate the camera's direction finely, on the gyroscope's clock.
+            var directions = [simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)]
+            for step in -200..<4200 {
+                let from = Double(step) / 1000
+                let turn = track.turn(from: from, to: from + 0.001, recipe: held, lead: 0) ?? .zero
+                directions.append(directions[directions.count - 1] * VideoLens.rotation(turn))
+            }
+            func direction(_ t: Double) -> simd_quatd {
+                let at = (t + 0.2) * 1000, index = min(directions.count - 2, max(0, Int(at)))
+                return simd_slerp(directions[index], directions[index + 1], at - Double(index))
+            }
+            func film(_ point: SIMD2<Double>, _ frame: Int) -> SIMD2<Double> {
+                let time = times[frame] - trueLead
+                let slide = lens.turned(.zero, by: direction(time).inverse) * -cancelled
+                var at = lens.turned(point, by: direction(time).inverse) + slide
+                for _ in 0..<4 {
+                    at = lens.turned(point, by: direction(time + simd_dot(at, lens.rows) * trueReadout / 2).inverse) + slide
+                }
+                return at
+            }
+            var matches: [[VideoMatch]] = []
+            for frame in 1..<frames {
+                matches.append((0..<35).map { cell in
+                    // Uneven positions, with about a quarter pixel of matching error.
+                    let point = SIMD2(Double(cell % 7 - 3) * 50, Double(cell / 7 - 2) * 38)
+                    let error = SIMD2(sin(Double(frame * 131 + cell * 57)), cos(Double(frame * 71 + cell * 97))) * 0.25
+                    return VideoMatch(source: film(point, frame), previous: film(point, frame - 1) + error)
+                })
+            }
+            guard let result = VideoStabilization.steady(matches: matches, visual: Array(repeating: nil, count: frames - 1), motion: track,
+                                                         recipe: held, lens: lens, times: times, size: size),
+                  let lead = result.lead, let readout = result.readout else { throw FilmError.message("Gyroscope stabilization failed.") }
+            guard abs(readout - trueReadout) < 0.003, cancelled > 0 || abs(lead - trueLead) < 0.0025 else {
+                throw FilmError.message("Sensor timing was misread: lead \(lead), readout \(readout).")
+            }
+            guard result.zoom < 1.22, result.views.allSatisfy({ $0.covers(size: size, zoom: result.zoom, lens: lens) }) else {
+                throw FilmError.message("Perspective stabilization exposed an edge.")
+            }
+            /// How unevenly a distant point moves from frame to frame, in steadied pixels.
+            func jitter(_ point: SIMD2<Double>) -> Double {
+                let path = (0..<frames).map { frame -> SIMD2<Double> in
+                    // Find the steadied position that shows this recorded one.
+                    let target = film(point, frame)
+                    var at = target
+                    for _ in 0..<12 { at += target - result.views[frame].source(of: at, lens: lens) }
+                    return at
+                }
+                let bends = (6..<frames - 6).map { simd_length_squared(path[$0 - 1] - 2 * path[$0] + path[$0 + 1]) }
+                return (bends.reduce(0, +) / Double(bends.count)).squareRoot()
+            }
+            let center = jitter(.zero), edges = [SIMD2(-160.0, 0), SIMD2(160.0, 0), SIMD2(150.0, 85), SIMD2(-150.0, -85)].map(jitter).max() ?? .infinity
+            print("perspective: center jitter", center, "edge jitter", edges, "lead", lead, "readout", readout, "crop", result.zoom)
+            guard center < 0.15, edges < 0.15 else { throw FilmError.message("The picture's edges jitter.") }
+
+            // The kernel must put each pixel where the geometry says.
+            let image = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(origin: .zero, size: size))
+            guard let sharpest = result.views.indices.max(by: { simd_length(result.views[$0].sway) < simd_length(result.views[$1].sway) }) else { continue }
+            let spot = SIMD2(120.0, 60.0)
+            let source = result.views[sharpest].source(of: spot, lens: lens) + SIMD2(192, 108)
+            let mark = CIImage(color: .white).cropped(to: CGRect(x: source.x.rounded() - 3, y: source.y.rounded() - 3, width: 6, height: 6))
+            let warped = result.apply(mark.composited(over: image), at: sharpest)
+            var pixels = [UInt8](repeating: 0, count: 384 * 216 * 4)
+            pixels.withUnsafeMutableBytes {
+                CIContext().render(warped, toBitmap: $0.baseAddress!, rowBytes: 384 * 4, bounds: warped.extent, format: .RGBA8, colorSpace: SceneDecoder.display)
+            }
+            let bright = (0..<384 * 216).filter { pixels[$0 * 4] > 128 }
+            // Rows of the bitmap run downward.
+            let x = Double(bright.map { $0 % 384 }.reduce(0, +)) / Double(max(1, bright.count)) + 0.5 - 192
+            let y = 108 - Double(bright.map { $0 / 384 }.reduce(0, +)) / Double(max(1, bright.count)) - 0.5
+            guard !bright.isEmpty, simd_distance(SIMD2(x, y), spot * result.zoom) < 1.5 else {
+                throw FilmError.message("The warp kernel disagrees with its geometry: \(x), \(y).")
+            }
+        }
+
+        // A pan with a little parallax. A close subject captures five matches, and three are missing.
+        let motion = [SIMD2<Double>?](repeating: SIMD2(4, -1), count: 40)
+        var shifts = [SIMD2<Double>?](repeating: SIMD2(0.8, -0.2), count: 40)
+        for i in 10..<15 { shifts[i] = SIMD2(-13, 8) }
+        for i in 25..<28 { shifts[i] = nil }
+        let steadied = VideoStabilization.steadyShifts(shifts, motion: motion, times: (1...40).map { Double($0) / 24 }, side: 384)
+        guard steadied.allSatisfy({ simd_distance($0, SIMD2(0.8, -0.2)) < 0.3 }) else {
+            throw FilmError.message("A bad image match disturbed the camera motion.")
+        }
     }
 
     private static func audioSample(at time: CMTime) throws -> CMSampleBuffer {

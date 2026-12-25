@@ -685,6 +685,7 @@ struct VideoGyroTrack: Codable, Sendable {
     let horizontalFieldOfView: Double
     let samples: [VideoGyroSample]
     /// How long before its timestamp a frame matches the gyroscope, measured on iPhone 17 Pro recordings.
+    /// The stabilizer refines this for each take, since it moves with the shutter speed.
     static let frameLead = 0.012
 
     /// Trapezoidal integration between adjacent video presentation timestamps.
@@ -718,21 +719,102 @@ struct VideoGyroTrack: Codable, Sendable {
         return result
     }
 
-    /// Project small camera rotations into the upright image's pixel axes.
-    func alignment(from start: Double, to end: Double, recipe: VideoRecipe, zoom: Double, size: CGSize) -> VideoPose? {
-        guard horizontalFieldOfView > 10, horizontalFieldOfView < 170,
-              let angular = rotation(from: start - Self.frameLead, to: end - Self.frameLead) else { return nil }
+    /// The camera's turn as a rotation vector in the upright image's axes: x right, y up, z toward
+    /// the viewer. Applied to a ray through a point of the later frame, it gives the earlier frame's ray.
+    func turn(from start: Double, to end: Double, recipe: VideoRecipe,
+              lead: Double = VideoGyroTrack.frameLead) -> SIMD3<Double>? {
+        guard let angular = rotation(from: start - lead, to: end - lead) else { return nil }
         // Rear sensors sit sideways in the phone; the front one is upright and faces the viewer.
         let front = recipe.mirrored == true
         let upright: Double = recipe.sensorHeight > recipe.sensorWidth ? 0 : 90
         let angle = (upright - (recipe.rotation / 90).rounded() * 90) * .pi / 180
-        let focal = max(size.width, size.height) * max(1, zoom) / (2 * tan(horizontalFieldOfView * .pi / 360))
         // Device axes are portrait x-right, y-up, z-toward-viewer.
-        // The alignment reverses the apparent rotation/translation of the scene.
         // Seen from the front camera, pitch and roll reverse; mirroring then reverses x and roll.
-        let dx = -angular.y * focal, dy = (front ? -angular.x : angular.x) * focal
-        let x = dx * cos(angle) - dy * sin(angle)
-        return .init(x: front ? -x : x, y: dx * sin(angle) + dy * cos(angle), angle: angular.z)
+        let dx = -angular.y, dy = front ? -angular.x : angular.x
+        let x = dx * cos(angle) - dy * sin(angle), y = dx * sin(angle) + dy * cos(angle)
+        return SIMD3(y, front ? x : -x, angular.z)
+    }
+
+    func lens(recipe: VideoRecipe, zoom: Double, size: CGSize) -> VideoLens? {
+        guard horizontalFieldOfView > 10, horizontalFieldOfView < 170, size.width > 0, size.height > 0 else { return nil }
+        let focal = max(size.width, size.height) * max(1, zoom) / (2 * tan(horizontalFieldOfView * .pi / 360))
+        let sideways = Int((recipe.rotation / 90).rounded()) % 2 != 0
+        return .init(focal: focal, rows: sideways ? SIMD2(2 / Double(size.width), 0) : SIMD2(0, 2 / Double(size.height)))
+    }
+}
+
+/// Pinhole geometry of the upright frame, in pixels about its center.
+struct VideoLens: Sendable {
+    let focal: Double
+    /// The dot product with a point gives its place in the sensor's readout, from -1 to 1 across the frame.
+    let rows: SIMD2<Double>
+
+    static func rotation(_ turn: SIMD3<Double>) -> simd_quatd {
+        let angle = simd_length(turn)
+        return angle > 1e-12 ? simd_quatd(angle: angle, axis: turn / angle) : simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+    }
+
+    func project(_ ray: SIMD3<Double>) -> SIMD2<Double> { SIMD2(ray.x, ray.y) * (-focal / ray.z) }
+
+    func turned(_ point: SIMD2<Double>, by rotation: simd_quatd) -> SIMD2<Double> {
+        project(rotation.act(SIMD3(point.x, point.y, -focal)))
+    }
+
+    /// Where the picture's center moves under a small turn.
+    func center(_ turn: SIMD3<Double>) -> SIMD2<Double> { SIMD2(-turn.y, turn.x) * focal }
+}
+
+/// A point in a frame and the same point in the frame before it, in pixels about the image center.
+struct VideoMatch: Sendable {
+    let source, previous: SIMD2<Double>
+}
+
+/// Maps one steadied frame back to the recorded one.
+struct VideoView: Sendable {
+    /// Turns a steadied ray to the camera's direction halfway through the frame's readout.
+    var turn: simd_quatd
+    /// Image shift the gyroscope can't see, from optical stabilization or moving the phone.
+    var shift: SIMD2<Double>
+    /// The camera's turn during readout: `sway` grows with the row's place, `bend` with its square.
+    var sway = SIMD3<Double>.zero
+    var bend = SIMD3<Double>.zero
+
+    /// The stabilizer's warp kernel repeats this for every pixel.
+    func source(of point: SIMD2<Double>, lens: VideoLens) -> SIMD2<Double> {
+        let ray = turn.act(SIMD3(point.x, point.y, -lens.focal))
+        let row = simd_dot(lens.project(ray) + shift, lens.rows)
+        let late = sway * row + bend * (row * row)
+        return lens.project(ray - simd_cross(late, ray)) + shift
+    }
+
+    /// A weaker correction. Readout skew is always fully removed.
+    func scaled(_ value: Double) -> VideoView {
+        var result = self
+        result.turn = simd_slerp(simd_quatd(ix: 0, iy: 0, iz: 0, r: 1), turn, value)
+        result.shift = shift * value
+        return result
+    }
+
+    /// Whether a centered crop contains only real pixels.
+    func covers(size: CGSize, zoom: Double, lens: VideoLens) -> Bool {
+        let half = SIMD2(Double(size.width), Double(size.height)) / 2
+        for x in [-1.0, 0, 1] {
+            for y in [-1.0, 0, 1] where x != 0 || y != 0 {
+                let at = source(of: SIMD2(x, y) * half / zoom, lens: lens)
+                guard abs(at.x) <= half.x + 1e-6, abs(at.y) <= half.y + 1e-6 else { return false }
+            }
+        }
+        return true
+    }
+
+    func requiredZoom(size: CGSize, limit: Double, lens: VideoLens) -> Double {
+        if covers(size: size, zoom: 1, lens: lens) { return 1 }
+        var low = 1.0, high = limit
+        for _ in 0..<16 {
+            let middle = (low + high) / 2
+            if covers(size: size, zoom: middle, lens: lens) { high = middle } else { low = middle }
+        }
+        return high
     }
 }
 
@@ -776,9 +858,56 @@ struct VideoStabilization: Sendable {
     let proxySize: CGSize
     let gyroFrames: Int
     let imageFrames: Int
+    /// Per-frame views of takes with gyroscope readings. Older takes use the rigid `poses` instead.
+    var views: [VideoView] = []
+    var lens: VideoLens?
+    /// Seconds a frame trails the gyroscope, and seconds from its first row to its last, measured in this take.
+    var lead: Double?
+    var readout: Double?
+
+    /// Turns each pixel's ray, which moves the edges further than the center just as turning the
+    /// camera does. It then undoes the turn between the middle row's readout and this row's.
+    private static let steadyKernel = CIWarpKernel(source: """
+        kernel vec2 steady(vec4 place, vec4 full, vec3 r0, vec3 r1, vec3 r2, vec3 sway, vec3 bend, vec2 shift, vec3 lens) {
+            vec3 ray = vec3((destCoord() - place.xy) * place.zw, -lens.x);
+            vec3 d = vec3(dot(r0, ray), dot(r1, ray), dot(r2, ray));
+            float row = dot(d.xy * (-lens.x / d.z) + shift, lens.yz);
+            d = d - cross(sway * row + bend * (row * row), d);
+            return (d.xy * (-lens.x / d.z) + shift) * full.xy + full.zw;
+        }
+        """)
+
+    private func warp(_ image: CIImage, into frame: CGRect, closer: Double, at index: Int) -> CIImage? {
+        guard let kernel = Self.steadyKernel, let lens, views.indices.contains(index), zoom > 1 else { return nil }
+        let view = views[index], extent = image.extent
+        let magnified = zoom * closer
+        let step = SIMD2(Double(proxySize.width / frame.width), Double(proxySize.height / frame.height)) / magnified
+        let full = SIMD2(Double(extent.width / proxySize.width), Double(extent.height / proxySize.height))
+        let middle = SIMD2(Double(frame.midX), Double(frame.midY)), target = SIMD2(Double(extent.midX), Double(extent.midY))
+        let matrix = simd_double3x3(view.turn).transpose
+        func vector(_ v: SIMD3<Double>) -> CIVector { CIVector(x: v.x, y: v.y, z: v.z) }
+        return kernel.apply(extent: frame, roiCallback: { _, rect in
+            // The readout bend curves edges by a few pixels at most.
+            var low = SIMD2(repeating: Double.infinity), high = -low
+            for x in [rect.minX, rect.maxX] {
+                for y in [rect.minY, rect.maxY] {
+                    let at = view.source(of: (SIMD2(Double(x), Double(y)) - middle) * step, lens: lens) * full + target
+                    low = simd_min(low, at)
+                    high = simd_max(high, at)
+                }
+            }
+            return CGRect(x: low.x, y: low.y, width: high.x - low.x, height: high.y - low.y).insetBy(dx: -12, dy: -12)
+        }, image: image, arguments: [
+            CIVector(x: middle.x, y: middle.y, z: step.x, w: step.y), CIVector(x: full.x, y: full.y, z: target.x, w: target.y),
+            vector(matrix.columns.0), vector(matrix.columns.1), vector(matrix.columns.2),
+            vector(view.sway), vector(view.bend), CIVector(x: view.shift.x, y: view.shift.y),
+            CIVector(x: lens.focal, y: lens.rows.x, z: lens.rows.y)
+        ])
+    }
 
     /// Frames are indexed in presentation order, exactly as in development.
     func apply(_ image: CIImage, at index: Int) -> CIImage {
+        if let warped = warp(image, into: image.extent, closer: 1, at: index) { return warped }
         guard poses.indices.contains(index), zoom > 1 else { return image }
         let extent = image.extent
         let pose = poses[index]
@@ -798,6 +927,7 @@ struct VideoStabilization: Sendable {
         let extent = image.extent
         let fit = min(1, maxLongSide / max(extent.width, extent.height))
         let size = CGSize(width: (extent.width * fit / 2).rounded(.down) * 2, height: (extent.height * fit / 2).rounded(.down) * 2)
+        if let warped = stabilization?.warp(image, into: CGRect(origin: .zero, size: size), closer: max(1, closer), at: index) { return warped }
         var transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
         var scale = max(1, closer)
         if let stabilization, stabilization.poses.indices.contains(index), stabilization.zoom > 1 {
@@ -815,6 +945,7 @@ struct VideoStabilization: Sendable {
 
     /// Smooth the camera trajectory symmetrically, preserving a slow deliberate pan.
     /// Bound the correction, then use one crop for the entire take to prevent zoom pumping.
+    /// This rigid version serves takes without gyroscope readings, whose field of view is unknown.
     static func smooth(path: [VideoPose], times: [Double], sections: [Int], size: CGSize,
                        gyroFrames: Int, imageFrames: Int) -> VideoStabilization {
         let radius = 0.45
@@ -855,22 +986,223 @@ struct VideoStabilization: Sendable {
         return .init(poses: corrections, zoom: zoom, proxySize: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
     }
 
-    /// Combine gyroscope and image motion. The gyroscope alone measures how the camera turned.
-    /// The image adds the shift caused by moving the camera, which the gyroscope can't see, but
-    /// it can also lock onto a subject passing close to the lens. Matches that contradict the
-    /// gyroscope are dropped, and the shift is steadied across neighboring frames, so one bad or
-    /// missing match doesn't jolt the picture.
-    static func fuse(gyro: [VideoPose?], visual: [VideoPose?], times: [Double], size: CGSize) -> [VideoPose?] {
-        let side = Double(max(size.width, size.height))
-        let shifts = gyro.indices.map { i -> SIMD2<Double>? in
-            guard let g = gyro[i], let v = visual[i], abs(v.angle - g.angle) < 0.02 else { return nil }
-            let shift = SIMD2(v.x - g.x, v.y - g.y)
-            return simd_length(shift) < side * 0.015 + 0.35 * hypot(g.x, g.y) ? shift : nil
+    /// Steadies a take from its gyroscope readings, adding the image shift the gyroscope can't see.
+    /// `matches[i]` and `visual[i]` link frame i + 1 to frame i. `visual` fills gaps in the readings.
+    static func steady(matches: [[VideoMatch]], visual: [VideoPose?], motion: VideoGyroTrack, recipe: VideoRecipe,
+                       lens: VideoLens, times: [Double], size: CGSize) -> VideoStabilization? {
+        let steps = 0..<max(0, times.count - 1)
+        guard matches.count == steps.count, visual.count == steps.count else { return nil }
+        func turns(_ lead: Double) -> [SIMD3<Double>?] {
+            steps.map { motion.turn(from: times[$0], to: times[$0 + 1], recipe: recipe, lead: lead) }
         }
-        return gyro.indices.map { i in
-            guard let g = gyro[i] else { return visual[i] }
-            let near = (max(0, i - 4)...min(gyro.count - 1, i + 4)).compactMap { j in shifts[j].map { (shift: $0, time: times[j]) } }
-            guard !near.isEmpty else { return g }
+        func shifts(_ turns: [SIMD3<Double>?]) -> [(shift: SIMD2<Double>, inliers: [Int])?] {
+            steps.map { i in turns[i].flatMap { shift(matches[i], turn: $0, lens: lens, size: size) } }
+        }
+        var gyro = turns(VideoGyroTrack.frameLead)
+        guard gyro.contains(where: { $0 != nil }) else { return nil }
+        var found = shifts(gyro)
+        let seen = steps.map { i -> SIMD2<Double>? in
+            guard let turn = gyro[i], let shift = found[i]?.shift else { return nil }
+            return lens.center(turn) + shift
+        }
+        let lead = Self.lead(seen: seen) { turns($0).map { $0.map(lens.center) } }
+        if lead != VideoGyroTrack.frameLead {
+            gyro = turns(lead)
+            found = shifts(gyro)
+        }
+        let readout = Self.readout(matches: matches, inliers: found.map { $0?.inliers ?? [] }, turns: gyro, lens: lens) {
+            motion.turn(from: times[$0] - 0.006, to: times[$0] + 0.006, recipe: recipe, lead: lead).map { $0 / 0.012 }
+        }
+        let extra = steadyShifts(found.map { $0?.shift }, motion: gyro.map { $0.map(lens.center) },
+                                 times: Array(times.dropFirst()), side: Double(max(size.width, size.height)))
+
+        // The camera's direction in every frame, and how far its picture has slid beyond that.
+        var directions = [simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)], slides = [SIMD2<Double>.zero], sections = [0]
+        for i in steps {
+            let turn = gyro[i] ?? visual[i].map { SIMD3($0.y / lens.focal, -$0.x / lens.focal, $0.angle) }
+            if let turn, simd_length(lens.center(turn) + extra[i]) < Double(max(size.width, size.height)) * 0.25, abs(turn.z) < 0.35 {
+                directions.append(simd_normalize(directions[i] * VideoLens.rotation(turn)))
+                slides.append(slides[i] - extra[i])
+                sections.append(sections[i])
+            } else {
+                // Shot cuts and untrackable motion start a new independent path.
+                directions.append(simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
+                slides.append(.zero)
+                sections.append(sections[i] + 1)
+            }
+        }
+        /// Frames of the same section within `radius` seconds.
+        func near(_ i: Int, _ radius: Double) -> Range<Int> {
+            var low = i, high = i + 1
+            while low > 0, sections[low - 1] == sections[i], times[i] - times[low - 1] <= radius { low -= 1 }
+            while high < times.count, sections[high] == sections[i], times[high] - times[i] <= radius { high += 1 }
+            return low..<high
+        }
+        func weight(_ i: Int, _ j: Int, _ spread: Double) -> Double {
+            let t = (times[j] - times[i]) / spread
+            return exp(-0.5 * t * t)
+        }
+
+        let maxZoom = 1.20
+        var views: [VideoView] = [], strengths: [Double] = []
+        for i in times.indices {
+            var direction = SIMD4<Double>.zero, slide = SIMD2<Double>.zero, total = 0.0
+            for j in near(i, 0.45) {
+                let w = weight(i, j, 0.16), q = directions[j].vector
+                direction += q * (simd_dot(q, directions[i].vector) < 0 ? -w : w)
+                slide += slides[j] * w
+                total += w
+            }
+            var view = VideoView(turn: directions[i].inverse * simd_normalize(simd_quatd(vector: direction)), shift: slides[i] - slide / total)
+            if readout != 0 {
+                let half = abs(readout) / 2
+                let after = motion.turn(from: times[i], to: times[i] + half, recipe: recipe, lead: lead) ?? .zero
+                let before = motion.turn(from: times[i] - half, to: times[i], recipe: recipe, lead: lead) ?? .zero
+                view.sway = (after + before) * (readout > 0 ? 0.5 : -0.5)
+                view.bend = (after - before) * 0.5
+            }
+            var strength = 1.0
+            if !view.covers(size: size, zoom: maxZoom, lens: lens) {
+                var low = 0.0, high = 1.0
+                for _ in 0..<16 {
+                    let middle = (low + high) / 2
+                    if view.scaled(middle).covers(size: size, zoom: maxZoom, lens: lens) { low = middle } else { high = middle }
+                }
+                strength = low
+            }
+            views.append(view)
+            strengths.append(strength)
+        }
+        // Ease into and out of a bounded correction, never exceeding any frame's own limit.
+        if strengths.contains(where: { $0 < 1 }) {
+            let floors = times.indices.map { i in near(i, 0.25).map { strengths[$0] }.min() ?? 1 }
+            for i in times.indices {
+                var sum = 0.0, total = 0.0
+                for j in near(i, 0.25) {
+                    let w = weight(i, j, 0.12)
+                    sum += floors[j] * w
+                    total += w
+                }
+                views[i] = views[i].scaled(sum / total)
+            }
+        }
+        var zoom = views.map { $0.requiredZoom(size: size, limit: maxZoom, lens: lens) }.max() ?? 1
+        // A subpixel margin covers interpolation at transformed edges.
+        if zoom > 1 { zoom *= 1 + 2 / min(size.width, size.height) }
+        return .init(poses: [], zoom: zoom, proxySize: size, gyroFrames: gyro.compactMap { $0 }.count,
+                     imageFrames: found.compactMap { $0 }.count, views: views, lens: lens, lead: lead, readout: readout)
+    }
+
+    /// The shift left between two frames once the camera's turn is removed. Points near the
+    /// edges count more, so the background wins over a subject in the middle.
+    static func shift(_ matches: [VideoMatch], turn: SIMD3<Double>, lens: VideoLens, size: CGSize) -> (shift: SIMD2<Double>, inliers: [Int])? {
+        guard matches.count >= 4 else { return nil }
+        let rotation = VideoLens.rotation(turn), reach = Double(hypot(size.width, size.height)) / 2
+        let left = matches.map { $0.previous - lens.turned($0.source, by: rotation) }
+        let weights = matches.map { 0.5 + simd_length($0.source) / reach }
+        var inliers: [Int] = [], best = 0.0
+        for seed in left {
+            let agreeing = left.indices.filter { simd_distance(left[$0], seed) <= 1.5 }
+            let score = agreeing.reduce(0.0) { $0 + weights[$1] }
+            if score > best { best = score; inliers = agreeing }
+        }
+        guard inliers.count >= 4, best >= 0.4 * weights.reduce(0, +) else { return nil }
+        return (inliers.reduce(SIMD2<Double>.zero) { $0 + left[$1] * weights[$1] } / best, inliers)
+    }
+
+    /// Shake alone: each value less the average of its neighbors, which holds the pan.
+    private static func shake(_ values: [SIMD2<Double>?]) -> [SIMD2<Double>?] {
+        values.indices.map { i in
+            guard let value = values[i] else { return nil }
+            let near = (max(0, i - 3)...min(values.count - 1, i + 3)).compactMap { values[$0] }
+            guard near.count >= 4 else { return nil }
+            let mean = near.reduce(SIMD2<Double>.zero) { $0 + $1 } / Double(near.count)
+            return value - mean
+        }
+    }
+
+    /// Finds how far frames trail the gyroscope by sliding its shake along the picture's. Keeps the
+    /// usual value if the take is too still, or if optical stabilization hides most of the shake.
+    static func lead(seen: [SIMD2<Double>?], motion: (Double) -> [SIMD2<Double>?]) -> Double {
+        let picture = shake(seen)
+        var best = VideoGyroTrack.frameLead, bestMatch = 0.8
+        for milliseconds in 0...30 {
+            let lead = Double(milliseconds) / 1000
+            let gyro = shake(motion(lead))
+            var count = 0.0, pictures = 0.0, gyros = 0.0, both = 0.0
+            for i in picture.indices {
+                guard let p = picture[i], let g = gyro[i] else { continue }
+                count += 1
+                pictures += simd_dot(p, p)
+                gyros += simd_dot(g, g)
+                both += simd_dot(p, g)
+            }
+            guard count >= 24, gyros > 0.25 * count, pictures > 0, both > 0.5 * gyros else { continue }
+            let match = both / (pictures * gyros).squareRoot()
+            if match > bestMatch { best = lead; bestMatch = match }
+        }
+        return best
+    }
+
+    /// Measures the time from the first row to the last from how much further a turning camera moves
+    /// late rows than early ones. Negative if the sensor reads the other way; 0 if the take can't tell.
+    static func readout(matches: [[VideoMatch]], inliers: [[Int]], turns: [SIMD3<Double>?], lens: VideoLens,
+                        rate: (Int) -> SIMD3<Double>?) -> Double {
+        var count = 0.0, xx = 0.0, xy = 0.0, yy = 0.0
+        for i in matches.indices where inliers[i].count >= 6 {
+            guard let turn = turns[i], let before = rate(i), let now = rate(i + 1) else { continue }
+            let rotation = VideoLens.rotation(turn)
+            let rows = inliers[i].map { index -> (x: SIMD2<Double>, y: SIMD2<Double>) in
+                let match = matches[i][index]
+                let skew = (now * simd_dot(match.source, lens.rows) - before * simd_dot(match.previous, lens.rows)) / 2
+                // The skew per second is large, so scale it down to stay in the linear range.
+                let moved = (lens.turned(match.source, by: VideoLens.rotation(skew * 0.01)) - match.source) / 0.01
+                return (moved, match.previous - lens.turned(match.source, by: rotation))
+            }
+            let x = rows.reduce(SIMD2<Double>.zero) { $0 + $1.x } / Double(rows.count)
+            let y = rows.reduce(SIMD2<Double>.zero) { $0 + $1.y } / Double(rows.count)
+            for row in rows {
+                xx += simd_dot(row.x - x, row.x - x)
+                xy += simd_dot(row.x - x, row.y - y)
+                yy += simd_dot(row.y - y, row.y - y)
+            }
+            count += Double(rows.count * 2 - 2)
+        }
+        guard count >= 200, xx > 0 else { return 0 }
+        let time = xy / xx, error = (max(0, yy - time * xy) / count / xx).squareRoot()
+        return abs(time) > 5 * error && abs(time) < 0.035 ? time : 0
+    }
+
+    /// Splits the leftover shift in two. The part that follows the camera's shake is optical
+    /// stabilization, fitted over the whole take so it keeps its speed. The rest is steadied across
+    /// neighboring frames, so a bad or missing match, or a subject passing close, doesn't jolt the picture.
+    static func steadyShifts(_ shifts: [SIMD2<Double>?], motion: [SIMD2<Double>?], times: [Double], side: Double) -> [SIMD2<Double>] {
+        let shiftShake = shake(shifts), motionShake = shake(motion)
+        let pairs = shifts.indices.compactMap { i -> (g: SIMD2<Double>, s: SIMD2<Double>)? in
+            guard let s = shiftShake[i], let g = motionShake[i] else { return nil }
+            return (g, s)
+        }
+        var gain = 0.0, limit = Double.infinity
+        if pairs.count >= 24, pairs.reduce(0.0, { $0 + simd_dot($1.g, $1.g) }) > 0.25 * Double(pairs.count) {
+            for _ in 0..<4 {
+                let kept = pairs.filter { simd_length($0.s - $0.g * gain) <= limit }
+                let both = kept.reduce(0.0) { $0 + simd_dot($1.g, $1.s) }
+                let power = kept.reduce(0.0) { $0 + simd_dot($1.g, $1.g) }
+                gain = both / max(1e-9, power)
+                let left = pairs.map { simd_length($0.s - $0.g * gain) }.sorted()
+                limit = max(0.2, 3 * left[left.count / 2])
+            }
+            gain = min(0.2, max(-1, gain))
+        }
+        let quick = shifts.indices.map { (motionShake[$0] ?? .zero) * gain }
+        let rest = shifts.indices.map { i -> SIMD2<Double>? in
+            guard let shift = shifts[i], let g = motion[i] else { return nil }
+            let left = shift - quick[i]
+            return simd_length(left) < side * 0.015 + 0.35 * simd_length(g) ? left : nil
+        }
+        return shifts.indices.map { i in
+            let near = (max(0, i - 4)...min(shifts.count - 1, i + 4)).compactMap { j in rest[j].map { (shift: $0, time: times[j]) } }
+            guard !near.isEmpty else { return quick[i] }
             let middle = SIMD2(near.map(\.shift.x).sorted()[near.count / 2], near.map(\.shift.y).sorted()[near.count / 2])
             // The small starting weight fades the shift out where no match can be trusted.
             var sum = SIMD2<Double>.zero, weight = 0.02
@@ -880,7 +1212,7 @@ struct VideoStabilization: Sendable {
                 sum += item.shift * w
                 weight += w
             }
-            return .init(x: g.x + sum.x / weight, y: g.y + sum.y / weight, angle: g.angle)
+            return quick[i] + sum / weight
         }
     }
 
@@ -900,8 +1232,8 @@ struct VideoStabilization: Sendable {
         let context = CIContext(options: [.cacheIntermediates: false])
         var previous: CGImage?
         // Motion from each frame to the one before it, so these start at the second frame.
-        var gyros: [VideoPose?] = [], visuals: [VideoPose?] = [], times: [Double] = []
-        var gyroFrames = 0, imageFrames = 0
+        var matched: [[VideoMatch]] = [], visuals: [VideoPose?] = [], times: [Double] = []
+        var lens: VideoLens?
         var size = CGSize.zero
         var start: Double?
         while times.count < frameLimit, let sample = output.copyNextSampleBuffer() {
@@ -914,13 +1246,16 @@ struct VideoStabilization: Sendable {
                 throw FilmError.message("Could not analyze a video frame.")
             }
             size = .init(width: image.width, height: image.height)
+            if lens == nil { lens = recipe.motion?.lens(recipe: recipe, zoom: digitalZoom, size: size) }
             if let previous, let previousTime = times.last {
-                let gyro = recipe.motion?.alignment(from: previousTime, to: time, recipe: recipe, zoom: digitalZoom, size: size)
-                let visual = autoreleasepool { imageAlignment(current: image, previous: previous, prior: gyro) }
-                if gyro != nil { gyroFrames += 1 }
-                if visual != nil { imageFrames += 1 }
-                gyros.append(gyro)
-                visuals.append(visual)
+                if let lens, let turn = recipe.motion?.turn(from: previousTime, to: time, recipe: recipe) {
+                    let rotation = VideoLens.rotation(turn)
+                    matched.append(autoreleasepool { matches(current: image, previous: previous) { lens.turned($0, by: rotation) } })
+                    visuals.append(nil)
+                } else {
+                    matched.append([])
+                    visuals.append(autoreleasepool { imageAlignment(current: image, previous: previous) })
+                }
             }
             times.append(time)
             previous = image
@@ -928,8 +1263,12 @@ struct VideoStabilization: Sendable {
         }
         if reader.status == .failed { throw reader.error ?? FilmError.message("Video motion analysis stopped early.") }
         guard times.count > 1, size.width > 0, size.height > 0 else { return nil }
+        if let motion = recipe.motion, let lens,
+           let steadied = steady(matches: matched, visual: visuals, motion: motion, recipe: recipe, lens: lens, times: times, size: size) {
+            return steadied
+        }
         var path = [VideoPose.zero], sections = [0]
-        for alignment in fuse(gyro: gyros, visual: visuals, times: Array(times.dropFirst()), size: size) {
+        for alignment in visuals {
             if let alignment, hypot(alignment.x, alignment.y) < max(size.width, size.height) * 0.25, abs(alignment.angle) < 0.35 {
                 path.append(alignment.followed(by: path[path.count - 1]))
                 sections.append(sections[sections.count - 1])
@@ -939,7 +1278,8 @@ struct VideoStabilization: Sendable {
                 sections.append(sections[sections.count - 1] + 1)
             }
         }
-        return smooth(path: path, times: times, sections: sections, size: size, gyroFrames: gyroFrames, imageFrames: imageFrames)
+        return smooth(path: path, times: times, sections: sections, size: size,
+                      gyroFrames: 0, imageFrames: visuals.compactMap { $0 }.count)
     }
 
     private static func proxy(_ buffer: CVPixelBuffer, recipe: VideoRecipe, zoom: Double, context: CIContext) throws -> CGImage? {
@@ -964,11 +1304,11 @@ struct VideoStabilization: Sendable {
         return context.createCGImage(upright, from: upright.extent)
     }
 
-    /// Match textured patches across the image, then robustly fit a rigid
-    /// alignment. Consensus rejects independently moving foreground regions.
-    static func imageAlignment(current: CGImage, previous: CGImage, prior: VideoPose? = nil) -> VideoPose? {
+    /// Match textured patches across the image. `predict` says about where a point of the
+    /// current frame was in the previous one.
+    static func matches(current: CGImage, previous: CGImage, predict: (SIMD2<Double>) -> SIMD2<Double>) -> [VideoMatch] {
         let w = current.width, h = current.height
-        guard w == previous.width, h == previous.height, w >= 64, h >= 64 else { return nil }
+        guard w == previous.width, h == previous.height, w >= 64, h >= 64 else { return [] }
         func samples(_ image: CGImage) -> [UInt8]? {
             var pixels = [UInt8](repeating: 0, count: w * h)
             let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
@@ -980,19 +1320,9 @@ struct VideoStabilization: Sendable {
             }
             return rendered ? pixels : nil
         }
-        guard let floating = samples(current), let reference = samples(previous) else { return nil }
+        guard let floating = samples(current), let reference = samples(previous) else { return [] }
         let center = SIMD2(Double(w - 1) / 2, Double(h - 1) / 2)
-        // A quick global translation seeds patch search when the camera pans.
-        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: current)
-        let handler = VNImageRequestHandler(cgImage: previous)
-        let estimate: VideoPose
-        if let prior { estimate = prior }
-        else if (try? handler.perform([request])) != nil, let t = request.results?.first?.alignmentTransform,
-                hypot(t.tx, t.ty) < Double(max(w, h)) * 0.22 {
-            estimate = .init(x: t.tx, y: t.ty)
-        } else { estimate = .zero }
-
-        var pairs: [(source: SIMD2<Double>, destination: SIMD2<Double>)] = []
+        var pairs: [VideoMatch] = []
         let gridX = 7, gridY = 5, patch = 5, search = 20
         // Choose a well-textured corner from each cell rather than clustering
         // all matches on one subject.
@@ -1019,7 +1349,7 @@ struct VideoStabilization: Sendable {
                 }
                 guard bestTexture > 100 else { continue }
                 let source = SIMD2(Double(fx), Double(h - 1 - fy)) - center
-                let prediction = CGPoint(x: source.x, y: source.y).applying(estimate.transform)
+                let prediction = predict(source)
                 let px = Int((prediction.x + center.x).rounded())
                 let py = h - 1 - Int((prediction.y + center.y).rounded())
                 let minX = max(patch, px - search), maxX = min(w - patch - 1, px + search)
@@ -1058,16 +1388,38 @@ struct VideoStabilization: Sendable {
                         if value < refined { refined = value; rx = x; ry = y }
                     }
                 }
-                pairs.append((source, SIMD2(Double(rx), Double(h - 1 - ry)) - center))
+                // Interpolate between pixels: the difference rises about linearly either side of the match.
+                func fraction(_ before: Int, _ after: Int) -> Double {
+                    let rise = max(before, after) - refined
+                    return rise > 0 ? min(0.5, max(-0.5, Double(before - after) / Double(2 * rise))) : 0
+                }
+                let sx = rx > minX && rx < maxX ? fraction(cost(rx - 1, ry, step: 1), cost(rx + 1, ry, step: 1)) : 0
+                let sy = ry > minY && ry < maxY ? fraction(cost(rx, ry - 1, step: 1), cost(rx, ry + 1, step: 1)) : 0
+                pairs.append(.init(source: source, previous: SIMD2(Double(rx) + sx, Double(h - 1 - ry) - sy) - center))
             }
         }
+        return pairs
+    }
+
+    /// Robustly fit a rigid alignment to matched patches. Consensus rejects independently
+    /// moving foreground regions.
+    static func imageAlignment(current: CGImage, previous: CGImage) -> VideoPose? {
+        // A quick global translation seeds patch search when the camera pans.
+        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: current)
+        let handler = VNImageRequestHandler(cgImage: previous)
+        var seed = SIMD2<Double>.zero
+        if (try? handler.perform([request])) != nil, let t = request.results?.first?.alignmentTransform,
+           hypot(t.tx, t.ty) < Double(max(current.width, current.height)) * 0.22 {
+            seed = SIMD2(Double(t.tx), Double(t.ty))
+        }
+        let pairs = matches(current: current, previous: previous) { $0 + seed }
         guard pairs.count >= 3 else { return nil }
         func fit(_ a: Int, _ b: Int) -> VideoPose? {
-            let p = pairs[b].source - pairs[a].source, q = pairs[b].destination - pairs[a].destination
+            let p = pairs[b].source - pairs[a].source, q = pairs[b].previous - pairs[a].previous
             guard simd_length(p) > 25, abs(simd_length(q) / simd_length(p) - 1) < 0.12 else { return nil }
             let angle = atan2(p.x * q.y - p.y * q.x, simd_dot(p, q))
             guard abs(angle) < 0.35 else { return nil }
-            let u = pairs[a].source, v = pairs[a].destination
+            let u = pairs[a].source, v = pairs[a].previous
             let shift = v - SIMD2(cos(angle)*u.x - sin(angle)*u.y, sin(angle)*u.x + cos(angle)*u.y)
             return .init(x: shift.x, y: shift.y, angle: angle)
         }
@@ -1075,7 +1427,7 @@ struct VideoStabilization: Sendable {
             pairs.indices.filter { index in
                 let pair = pairs[index]
                 let aligned = CGPoint(x: pair.source.x, y: pair.source.y).applying(pose.transform)
-                return hypot(aligned.x - pair.destination.x, aligned.y - pair.destination.y) <= 2.5
+                return hypot(aligned.x - pair.previous.x, aligned.y - pair.previous.y) <= 2.5
             }
         }
         var consensus: [Int] = []
@@ -1091,10 +1443,10 @@ struct VideoStabilization: Sendable {
         // Least-squares rigid fit on inliers.
         let n = Double(consensus.count)
         let p = consensus.reduce(SIMD2<Double>.zero) { $0 + pairs[$1].source } / n
-        let q = consensus.reduce(SIMD2<Double>.zero) { $0 + pairs[$1].destination } / n
+        let q = consensus.reduce(SIMD2<Double>.zero) { $0 + pairs[$1].previous } / n
         var dot = 0.0, cross = 0.0
         for index in consensus {
-            let a = pairs[index].source - p, b = pairs[index].destination - q
+            let a = pairs[index].source - p, b = pairs[index].previous - q
             dot += simd_dot(a,b)
             cross += a.x * b.y - a.y * b.x
         }
