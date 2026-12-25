@@ -11,6 +11,15 @@ import simd
         try checkStabilization()
         try checkDenoising()
         try checkZoom()
+        // Ordinary rooms keep the usual shutter, dim ones get a longer one, and feeding the result back settles at once.
+        let slow: Double = 1.0 / 24, usual: Double = 1.0 / 48, room: Double = 1.0 / 30, dim: Double = 1.0 / 32
+        let exposures: [[Double]] = [[120, room, usual], [880, room, usual], [5184, slow, slow], [3200, dim, dim], [0, 0, usual]]
+        for exposure in exposures {
+            let iso = exposure[0], seconds = exposure[1], expected = exposure[2]
+            let limit = VideoShutter.limit(iso: iso, seconds: seconds, maximumISO: 12_000)
+            let again = VideoShutter.limit(iso: iso * seconds / limit, seconds: limit, maximumISO: 12_000)
+            guard abs(limit - expected) < 1e-9, abs(again - limit) < 1e-9 else { throw FilmError.message("Video shutter limit is wrong: \(iso) \(seconds) \(limit) \(again).") }
+        }
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "bayer-video-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

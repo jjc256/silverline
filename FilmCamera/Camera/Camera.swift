@@ -416,6 +416,8 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             output.maxPhotoQualityPrioritization = .quality
             try camera.lockForConfiguration()
+            // Video's shutter limit must not reach photos.
+            camera.activeMaxExposureDuration = .invalid
             camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1)
             camera.unlockForConfiguration()
             device = camera
@@ -453,6 +455,7 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let frame = CMTime(value: 1, timescale: CMTimeScale(VideoLog.frameRate))
             camera.activeVideoMinFrameDuration = frame
             camera.activeVideoMaxFrameDuration = frame
+            limitShutter(camera, to: VideoShutter.usual)
             camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1)
             camera.unlockForConfiguration()
             if !session.outputs.contains(rawVideo) {
@@ -815,8 +818,27 @@ final class CameraHardware: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     func readHistogram() async -> ([Double], Int?) {
         await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: (self.bins, self.reading)) }
+            queue.async {
+                self.followLight()
+                continuation.resume(returning: (self.bins, self.reading))
+            }
         }
+    }
+
+    /// Lets video use a longer shutter in the dark. Recording locks the exposure, which ends this.
+    private func followLight() {
+        guard videoMode, let device, device.exposureMode == .continuousAutoExposure else { return }
+        let limit = VideoShutter.limit(iso: Double(device.iso), seconds: device.exposureDuration.seconds, maximumISO: Double(device.activeFormat.maxISO))
+        // Small changes would only make the exposure hunt.
+        guard abs(log2(limit / device.activeMaxExposureDuration.seconds)) > 0.1, (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        limitShutter(device, to: limit)
+    }
+
+    /// Call with the device locked for configuration.
+    private func limitShutter(_ device: AVCaptureDevice, to seconds: Double) {
+        let limit = CMTime(seconds: seconds, preferredTimescale: 1_000_000), format = device.activeFormat
+        device.activeMaxExposureDuration = CMTimeMinimum(format.maxExposureDuration, CMTimeMaximum(format.minExposureDuration, limit))
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {

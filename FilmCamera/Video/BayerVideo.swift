@@ -28,6 +28,21 @@ enum VideoLog {
     static func decode(_ v: Float) -> Float { max(0, exp2(v * span + logFloor) - floor) }
 }
 
+/// The longest shutter auto exposure may use for video. Stabilizing can't remove the blur of a
+/// shaking phone, so this holds to a film camera's 1/48 s until the light is too low for it.
+enum VideoShutter {
+    static let usual = 1.0 / 48, longest = 1.0 / VideoLog.frameRate
+    /// Beyond this ISO, a longer shutter looks better than more noise.
+    static let noisyISO = 3200.0
+
+    /// `iso` and `seconds` are the current exposure. Their product depends only on the scene, so
+    /// changing the limit doesn't change the answer.
+    static func limit(iso: Double, seconds: Double, maximumISO: Double) -> Double {
+        let needed = iso * seconds / min(noisyISO, maximumISO * 0.9)
+        return needed.isFinite ? min(longest, max(usual, needed)) : usual
+    }
+}
+
 /// Per-clip metadata stored beside the encoded movie. The ProRes RAW sensor
 /// attachments are captured from the first frame; exposure and white balance
 /// are locked for the length of the recording.
