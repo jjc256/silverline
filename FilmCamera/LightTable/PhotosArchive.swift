@@ -47,7 +47,7 @@ import UniformTypeIdentifiers
             let date = video ? frame.date : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
             do {
                 try await library.withRetainedDevelopment(frame: frame.id, run: run) {
-                    try await PhotosExport.save(url, as: ExportIdentity(frame: frame.id, run: run), captureDate: date, video: video)
+                    try await PhotosExport.save(url, as: ExportIdentity(frame: frame.id, run: run), turns: frame.turns, captureDate: date, video: video)
                 }
                 try library.recordPhotosSave(frame: frame.id, run: run)
                 saved += 1

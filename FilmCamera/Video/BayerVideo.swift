@@ -665,6 +665,15 @@ struct VideoZoom: Codable, Sendable, Equatable {
 }
 
 extension VideoRecipe {
+    /// The same video developed further clockwise. A selfie is mirrored after it is turned, so
+    /// its angle runs the other way.
+    func turned(by turns: Int) -> VideoRecipe {
+        var recipe = self
+        let angle = (rotation + Double(turns) * (mirrored == true ? -90 : 90)).truncatingRemainder(dividingBy: 360)
+        recipe.rotation = angle < 0 ? angle + 360 : angle
+        return recipe
+    }
+
     /// The widest framing of the take, which sets the film's size and the stabilizer's view.
     func widestZoom(initial: Double) -> Double {
         max(1, ([initial] + (zooms ?? []).map(\.factor)).filter(\.isFinite).min() ?? 1)

@@ -1,8 +1,9 @@
 import CoreImage
 import Foundation
+import ImageIO
 
 @main struct MultipleExposureCheck {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
         let stock = try Stock.load(resources: resources)[0]
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -40,6 +41,39 @@ import Foundation
             hot.enqueue([warm.id])
             precondition(!hot.paused && hot.active == warm.id && hot.frames[0].state == .developing, "A frame resumed after a heat pause stayed queued.")
             hot.cancelActive()
+
+            // Rotating edits the developed files and preview, persists, and leaves the original alone.
+            let turning = Library(directory: directory.appending(path: "turning"))
+            let picture = context.jpegRepresentation(of: CIImage(color: .gray).cropped(to: area), colorSpace: SceneDecoder.display)!
+            var turned = try turning.capture(data: data, preview: picture, input: .heic, info: CaptureInfo(), stock: stock)
+            let run = UUID(), original = try Data(contentsOf: turned.original(in: turning.directory))
+            try FileManager.default.createDirectory(at: turned.run(run, in: turning.directory), withIntermediateDirectories: true)
+            try data.write(to: turned.run(run, in: turning.directory).appending(path: "scan.heic"))
+            turned.finishDevelopment(run)
+            let encoder = JSONEncoder()
+            try encoder.encode(turned).write(to: turned.folder(in: turning.directory).appending(path: "frame.json"))
+            let shelf = Library(directory: turning.directory)
+            func turns(_ url: URL) -> Int { FileRotation.turns(of: CGImageSourceCreateWithURL(url as CFURL, nil)!) }
+            let scan = turned.run(run, in: shelf.directory).appending(path: "scan.heic"), preview = turned.folder(in: shelf.directory).appending(path: "preview.jpg")
+            await shelf.rotate(turned.id, by: -1)
+            precondition(turns(scan) == 3 && turns(preview) == 3 && turns(turned.original(in: shelf.directory)) == 3 && shelf.frames[0].developmentTurns == 0 && Library(directory: shelf.directory).frames[0].turns == 3, "Rotation was not written.")
+            await shelf.rotate(turned.id, by: 1)
+            precondition(turns(scan) == 0 && turns(preview) == 0 && shelf.frames[0].quarterTurns == nil, "Rotation does not wrap around.")
+            // A damaged file stops the rotation before anything changes.
+            try Data([1, 2, 3]).write(to: scan)
+            await shelf.rotate(turned.id, by: 1)
+            precondition(turns(preview) == 0 && shelf.frames[0].turns == 0 && shelf.notice != nil, "A failed rotation left the frame half turned.")
+            precondition(turns(turned.original(in: shelf.directory)) == 0, "A failed rotation turned the original.")
+            // An original that can't be turned doesn't stop the developed files, and the next development makes up for it.
+            try data.write(to: scan)
+            try Data([1, 2, 3]).write(to: turned.original(in: shelf.directory))
+            await shelf.rotate(turned.id, by: 1)
+            precondition(turns(scan) == 1 && turns(preview) == 1 && shelf.frames[0].developmentTurns == 1, "A stuck original blocked rotation.")
+            try original.write(to: turned.original(in: shelf.directory))
+            await shelf.rotate(turned.id, by: 1)
+            precondition(turns(scan) == 2 && turns(turned.original(in: shelf.directory)) == 2 && shelf.frames[0].developmentTurns == 0, "The original didn't catch up.")
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: shelf.directory.path).filter { $0.hasPrefix(".turning") }
+            precondition(leftovers.isEmpty, "Rotation left temporary files.")
         }
 
         func sample(_ image: CIImage) -> SIMD4<Float> {

@@ -162,7 +162,7 @@ enum FrameSync: Equatable, Sendable {
         var hasher = Hasher()
         for frame in frames {
             hasher.combine(frame.id); hasher.combine(frame.state.rawValue); hasher.combine(frame.finishedID)
-            hasher.combine(frame.driveVersion); hasher.combine(frame.runID)
+            hasher.combine(frame.driveVersion); hasher.combine(frame.runID); hasher.combine(frame.turns)
         }
         return hasher.finalize()
     }
@@ -576,6 +576,25 @@ enum FrameSync: Equatable, Sendable {
             library.notice = error.localizedDescription
         }
         kick()
+    }
+
+    /// Turns frames clockwise in 90° steps. Files that are only in Drive are downloaded first,
+    /// so the real scan or film is turned and then backed up again.
+    func rotate(_ ids: [UUID], by turns: Int) async {
+        for id in ids {
+            guard let frame = library.frames.first(where: { $0.id == id }), library.canRotate(frame) else { continue }
+            var partial = false
+            if frame.driveOnly || frame.freed {
+                guard signedIn else { library.notice = "Sign in to Google Drive to rotate frames whose files are stored there."; return }
+                // A scan that was removed without a backup exists only as its thumbnail.
+                partial = !frame.driveOnly && frame.originalArchived != true && cloud?.latest[id].map { !$0.header.scanIncluded } ?? false
+                if !partial {
+                    await download(id)
+                    guard let latest = library.frames.first(where: { $0.id == id }), !latest.driveOnly, !latest.freed else { continue }
+                }
+            }
+            await library.rotate(id, by: turns, partial: partial)
+        }
     }
 
     /// Deletes frames from the iPhone and every backed-up version from Drive.

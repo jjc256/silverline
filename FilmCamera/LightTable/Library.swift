@@ -37,6 +37,13 @@ struct Frame: Codable, Identifiable, Sendable {
     /// The Google Drive version this frame lives in. Only its record and a thumbnail
     /// remain on the iPhone; downloading the version restores the complete frame.
     private(set) var driveVersion: String?
+    /// Clockwise 90° turns made in the Light Table. The files are already turned.
+    private(set) var quarterTurns: Int?
+    var turns: Int { (quarterTurns ?? 0) & 3 }
+    /// How many of those turns the original has, if any.
+    private(set) var originalTurns: Int?
+    /// What a new development still needs, for an original whose orientation can't be edited.
+    var developmentTurns: Int { (turns - (originalTurns ?? 0)) & 3 }
 
     var displayedStock: Stock { finishedStock ?? stock }
     var savedToPhotos: Bool { finishedID != nil && savedRunID == finishedID }
@@ -57,6 +64,8 @@ struct Frame: Codable, Identifiable, Sendable {
     }
 
     mutating func recordOriginalSave(_ assetID: String) { originalAssetID = assetID }
+    /// For an original recovered from an older copy, which was never turned.
+    mutating func forgetOriginalTurns() { originalTurns = nil }
     mutating func markOriginalArchived(_ archived: Bool) {
         originalArchived = archived ? true : nil
         if !archived { originalMissing = nil }
@@ -76,6 +85,17 @@ struct Frame: Codable, Identifiable, Sendable {
         savedRunID = current.savedRunID
     }
 
+    mutating func rotate(by turns: Int, originals: Bool) {
+        let next = (self.turns + turns) & 3
+        quarterTurns = next == 0 ? nil : next
+        if originals {
+            originalTurns = quarterTurns
+            originalAssetID = nil
+        }
+        // The copy in Photos, if any, is turned the old way.
+        savedRunID = nil
+    }
+
     mutating func selectStock(_ next: Stock) {
         // Preserve the label of an older scan while a replacement is queued or developing.
         if finishedID != nil && finishedStock == nil { finishedStock = stock }
@@ -91,6 +111,19 @@ struct Frame: Codable, Identifiable, Sendable {
     func folder(in library: URL) -> URL { library.appending(path: id.uuidString, directoryHint: .isDirectory) }
     func original(in library: URL) -> URL {
         folder(in: library).appending(path: "Original.\(input.fileExtension)")
+    }
+    /// The files that hold the orientation of what was captured.
+    func orientedOriginals(in library: URL) -> [URL] {
+        let folder = folder(in: library), original = original(in: library)
+        switch input {
+        case .chart: return []
+        case .video: return [original, folder.appending(path: VideoRecipe.filename)]
+        case .hdr: return (0..<3).map { folder.appending(path: HDRBracket.filename($0)) }
+        case .multiple:
+            guard let data = try? Data(contentsOf: original), let recipe = try? JSONDecoder().decode(MultipleExposure.self, from: data) else { return [] }
+            return recipe.layers.indices.map { folder.appending(path: recipe.filename($0)) }
+        case .bayer, .proRAW, .heic, .imported: return [original]
+        }
     }
     func run(_ id: UUID, in library: URL) -> URL {
         folder(in: library).appending(path: id.uuidString, directoryHint: .isDirectory)
@@ -111,6 +144,7 @@ struct Frame: Codable, Identifiable, Sendable {
     private let developer = Developer()
     private var task: Task<Void, Never>?
     private var retainedRuns: [UUID: Int] = [:]
+    private(set) var rotating: Set<UUID> = []
     private let files = FileManager.default
 
     init(directory: URL) {
@@ -127,7 +161,7 @@ struct Frame: Codable, Identifiable, Sendable {
                                                        options: [])
             for candidate in folders {
                 let name = candidate.lastPathComponent
-                if name.hasPrefix(".deleted-"), UUID(uuidString: String(name.dropFirst(9))) != nil {
+                if name.hasPrefix(".deleted-") || name.hasPrefix(".turning-"), UUID(uuidString: String(name.dropFirst(9))) != nil {
                     try? files.removeItem(at: candidate)
                     continue
                 }
@@ -256,7 +290,7 @@ struct Frame: Codable, Identifiable, Sendable {
 
     func enqueue(_ ids: [UUID], settings: Settings? = nil, stock: Stock? = nil, restart: Bool = false) {
         for id in ids {
-            guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing else { continue }
+            guard var frame = frames.first(where: { $0.id == id }), frame.state != .developing, !rotating.contains(id) else { continue }
             guard frame.originalAvailable else {
                 notice = frame.driveOnly ? "Download this frame from Google Drive before developing it again."
                     : frame.originalMissing == true ? "Recover the original RAW before developing this frame again." : "Download the original before developing this frame again."
@@ -281,6 +315,34 @@ struct Frame: Codable, Identifiable, Sendable {
         guard !paused else { return }
         paused = true
         pausedAutomatically = true
+    }
+
+    /// Whether nothing is about to replace a frame's files.
+    func canRotate(_ frame: Frame) -> Bool {
+        active != frame.id && ![.developing, .queued].contains(frame.state) && !rotating.contains(frame.id)
+    }
+
+    /// Turns a frame clockwise in 90° steps by editing its developed files, preview and originals.
+    /// Its files must all be on the iPhone, unless `partial` accepts that some exist nowhere else.
+    func rotate(_ id: UUID, by turns: Int, partial: Bool = false) async {
+        guard let frame = frames.first(where: { $0.id == id }), canRotate(frame), !frame.driveOnly, partial || !frame.freed else { return }
+        rotating.insert(id)
+        defer { rotating.remove(id) }
+        let folder = frame.folder(in: directory), stage = directory.appending(path: ".turning-\(UUID().uuidString)")
+        let preview = folder.appending(path: "preview.jpg")
+        let developed = (frame.finishedID.map { FileRotation.files(in: frame.run($0, in: directory)) } ?? [])
+            + (files.fileExists(atPath: preview.path) ? [preview] : [])
+        let originals = frame.originalAvailable ? frame.orientedOriginals(in: directory) : []
+        // An original that couldn't be turned before catches up now.
+        let originalTurns = turns + frame.developmentTurns
+        do {
+            let turnedOriginals = try await Task.detached(priority: .userInitiated) {
+                try FileRotation.turn(developed, by: turns, originals: originals, originalsBy: originalTurns, stage: stage)
+            }.value
+            guard var current = frames.first(where: { $0.id == id }) else { return }
+            current.rotate(by: turns, originals: turnedOriginals)
+            try save(current)
+        } catch { notice = "This frame could not be rotated: \(error.localizedDescription)" }
     }
 
     /// Record only a successfully exported development. A concurrent redevelop
@@ -358,7 +420,10 @@ struct Frame: Codable, Identifiable, Sendable {
             try files.moveItem(at: staged, to: destination)
         }
         frame.markOriginalArchived(false)
-        if let assetID { frame.recordOriginalSave(assetID) }
+        if let assetID {
+            if assetID != frame.originalAssetID { frame.forgetOriginalTurns() }
+            frame.recordOriginalSave(assetID)
+        }
         try save(frame)
     }
 
@@ -422,7 +487,7 @@ struct Frame: Codable, Identifiable, Sendable {
 
     func delete(_ id: UUID) throws {
         guard let frame = frames.first(where: { $0.id == id }) else { return }
-        guard active != id, frame.state != .developing else {
+        guard active != id, frame.state != .developing, !rotating.contains(id) else {
             throw FilmError.message("Cancel development before deleting this frame.")
         }
         let tombstone = directory.appending(path: ".deleted-\(id.uuidString)")
@@ -436,7 +501,7 @@ struct Frame: Codable, Identifiable, Sendable {
     /// Drive `version` holds this frame's current files. Downloading restores it.
     func offloadToDrive(frame id: UUID, version: String) throws {
         guard var frame = frames.first(where: { $0.id == id }), !frame.driveOnly else { return }
-        guard active != id, frame.state != .developing, frame.state != .queued,
+        guard active != id, frame.state != .developing, frame.state != .queued, !rotating.contains(id),
               frame.finishedID.map({ retainedRuns[$0] == nil }) ?? true else {
             throw FilmError.message("Wait for development to finish before removing its download.")
         }
@@ -602,6 +667,7 @@ struct Frame: Codable, Identifiable, Sendable {
                                                report: report) { [weak self] value in
                     await self?.setProgress(value)
                 }
+                try FileRotation.turn(FileRotation.files(in: run), by: frame.developmentTurns, stage: directory.appending(path: ".turning-\(UUID().uuidString)"))
                 frame.finishDevelopment(runID)
             } catch is CancellationError {
                 frame.state = .paused

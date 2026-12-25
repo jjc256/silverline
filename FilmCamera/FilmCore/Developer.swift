@@ -675,11 +675,185 @@ struct ExportIdentity: Sendable {
     }
 
     /// The name a development's file is shared or saved under, such as Silverline-1A2B3C4D-5E6F7A8B.heic.
-    func filename(for file: String) -> String {
+    /// A turned copy has a name of its own too.
+    func filename(for file: String, turns: Int = 0) -> String {
         let name = file as NSString
         // A film and its first frame need different names, or they could be paired as a Live Photo.
         let kind = name.deletingPathExtension == "scan" ? "" : "-" + name.deletingPathExtension
-        return "Silverline-\(frame.uuidString.prefix(8))-\(run.uuidString.prefix(8))\(kind).\(name.pathExtension)"
+        return "Silverline-\(frame.uuidString.prefix(8))-\(run.uuidString.prefix(8))\(kind)\(turns == 0 ? "" : "-r\(turns * 90)").\(name.pathExtension)"
+    }
+}
+
+/// Turns pictures and films clockwise in 90° steps by editing their orientation, which leaves
+/// the picture itself as it was encoded.
+enum FileRotation {
+    /// Turns a frame's files together. `stage` is an empty folder on the same volume. Every new
+    /// file is finished there first, and if one can't take its place the old ones come back.
+    /// Returns whether the originals were turned. An original without an editable orientation
+    /// is left alone, and doesn't stop the developed files from turning.
+    @discardableResult
+    static func turn(_ urls: [URL], by turns: Int, originals: [URL] = [], originalsBy originalTurns: Int = 0, stage: URL) throws -> Bool {
+        let files = FileManager.default
+        try files.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: stage) }
+        func staged(_ urls: [URL], by turns: Int, _ name: String) throws -> [(new: URL, old: URL)] {
+            guard turns & 3 != 0 else { return [] }
+            return try urls.enumerated().map { index, url in
+                let new = stage.appending(path: "\(name)\(index)-\(url.lastPathComponent)")
+                try write(url, turnedBy: turns, to: new)
+                return (new, url)
+            }
+        }
+        var changes = try staged(urls, by: turns, "a")
+        let turnedOriginals = originals.isEmpty ? nil : try? staged(originals, by: originalTurns, "b")
+        changes += turnedOriginals ?? []
+        // Links keep the old files until every new one is in place.
+        for (index, change) in changes.enumerated() { try files.linkItem(at: change.old, to: stage.appending(path: "old\(index)")) }
+        for (index, change) in changes.enumerated() where rename(change.new.path, change.old.path) != 0 {
+            for done in 0..<index { rename(stage.appending(path: "old\(done)").path, changes[done].old.path) }
+            throw FilmError.message("The rotated files could not be saved.")
+        }
+        return turnedOriginals != nil
+    }
+
+    /// The pictures and films of a finished development.
+    static func files(in run: URL) -> [URL] {
+        ["scan.heic", "scan.jpg", "scan.tiff", "negative.jpg", "linear.jpg", "thumbnail.jpg", "film.mov"].map { run.appending(path: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Clockwise turns an unmirrored image file asks for when shown.
+    static func turns(of source: CGImageSource) -> Int { [6: 1, 3: 2, 8: 3][orientation(of: source)] ?? 0 }
+
+    static func orientation(of source: CGImageSource) -> UInt32 {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+        return (properties?[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+    }
+
+    /// The orientation tag after more clockwise turns. Selfies start from a mirrored one.
+    static func tag(_ tag: UInt32, turnedBy turns: Int) -> UInt32 {
+        let next: [UInt32: UInt32] = [1: 6, 6: 3, 3: 8, 8: 1, 2: 7, 7: 4, 4: 5, 5: 2]
+        return (0..<(turns & 3)).reduce(tag) { tag, _ in next[tag] ?? tag }
+    }
+
+    private static func write(_ source: URL, turnedBy turns: Int, to destination: URL) throws {
+        let files = FileManager.default
+        let failure = FilmError.message("\(source.lastPathComponent) could not be rotated.")
+        // Copies are APFS clones, so even a long film copies at once and takes no extra space.
+        switch source.pathExtension.lowercased() {
+        case "mov":
+            try files.copyItem(at: source, to: destination)
+            if source.lastPathComponent == "Original.mov" {
+                // The log recording is stored as the sensor saw it. Show it the way it develops.
+                let recipe = try VideoRecipe.load(beside: source).turned(by: turns)
+                try turnMovie(destination, to: Int((recipe.rotation / 90).rounded()))
+            } else {
+                try turnMovie(destination, by: turns)
+            }
+        case "json":
+            // A video's calibration, which holds the angle it develops at.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(VideoRecipe.load(beside: source).turned(by: turns)).write(to: destination)
+        case "dng":
+            try files.copyItem(at: source, to: destination)
+            try turnDNG(destination, by: turns)
+        default:
+            guard let image = CGImageSourceCreateWithURL(source as CFURL, nil), let type = CGImageSourceGetType(image),
+                  let output = CGImageDestinationCreateWithURL(destination as CFURL, type, 1, nil) else { throw failure }
+            let tag = tag(orientation(of: image), turnedBy: turns)
+            guard CGImageDestinationCopyImageSource(output, image, [kCGImageDestinationOrientation: tag] as CFDictionary, nil),
+                  let result = CGImageSourceCreateWithURL(destination as CFURL, nil), orientation(of: result) == tag else { throw failure }
+            // An HDR photo's gain map must come along.
+            for kind in [kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap]
+            where CGImageSourceCopyAuxiliaryDataInfoAtIndex(image, 0, kind) != nil {
+                guard CGImageSourceCopyAuxiliaryDataInfoAtIndex(result, 0, kind) != nil else { throw failure }
+            }
+        }
+    }
+
+    /// Changes the two bytes of a DNG that hold its orientation. Everything else stays as captured.
+    private static func turnDNG(_ url: URL, by turns: Int) throws {
+        let failure = FilmError.message("This DNG's orientation can't be edited.")
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        func read(_ at: UInt64, _ count: Int) throws -> [UInt8] {
+            try file.seek(toOffset: at)
+            guard let data = try file.read(upToCount: count), data.count == count else { throw failure }
+            return [UInt8](data)
+        }
+        let head = try read(0, 8)
+        guard head[0] == head[1], head[0] == 0x49 || head[0] == 0x4D else { throw failure }
+        let little = head[0] == 0x49
+        func number(_ bytes: ArraySlice<UInt8>) -> UInt64 { (little ? Array(bytes.reversed()) : Array(bytes)).reduce(0) { $0 << 8 | UInt64($1) } }
+        guard number(head[2..<4]) == 42 else { throw failure }
+        let directory = number(head[4..<8]), count = Int(number(try read(directory, 2)[...]))
+        let entries = try read(directory + 2, count * 12)
+        for index in 0..<count {
+            let entry = entries[(index * 12)..<(index * 12 + 12)], start = entry.startIndex
+            guard number(entry[start..<start + 2]) == 274 else { continue }
+            let old = UInt32(number(entry[start + 8..<start + 10]))
+            guard number(entry[start + 2..<start + 4]) == 3, number(entry[start + 4..<start + 8]) == 1, (1...8).contains(old) else { throw failure }
+            let new = UInt8(tag(old, turnedBy: turns))
+            try file.seek(toOffset: directory + 2 + UInt64(index * 12 + 8))
+            try file.write(contentsOf: Data(little ? [new, 0] : [0, new]))
+            try file.synchronize()
+            guard let result = CGImageSourceCreateWithURL(url as CFURL, nil), orientation(of: result) == UInt32(new) else { throw failure }
+            return
+        }
+        throw failure
+    }
+
+    /// Sets the display matrix in the QuickTime header of the movie's picture track.
+    /// Turns it `by` more steps, or `to` an exact number of them.
+    private static func turnMovie(_ url: URL, by turns: Int = 0, to exact: Int? = nil) throws {
+        let failure = FilmError.message("This film could not be rotated.")
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        func number(_ data: Data, _ at: Int, _ bytes: Int) -> UInt64 {
+            data[(data.startIndex + at)..<(data.startIndex + at + bytes)].reduce(0) { $0 << 8 | UInt64($1) }
+        }
+        /// The boxes directly inside a range of the file: type, first byte of content, and end.
+        func boxes(from start: UInt64, to end: UInt64) throws -> [(type: String, body: UInt64, end: UInt64)] {
+            var result: [(type: String, body: UInt64, end: UInt64)] = [], at = start
+            while at + 8 <= end {
+                try file.seek(toOffset: at)
+                guard let head = try file.read(upToCount: 16), head.count >= 8 else { throw failure }
+                var size = number(head, 0, 4), header: UInt64 = 8
+                if size == 1, head.count == 16 { size = number(head, 8, 8); header = 16 }
+                if size == 0 { size = end - at }
+                guard size >= header, size <= end - at else { throw failure }
+                result.append((String(decoding: head[head.startIndex + 4..<head.startIndex + 8], as: UTF8.self), at + header, at + size))
+                at += size
+            }
+            return result
+        }
+        guard let movie = try boxes(from: 0, to: length).first(where: { $0.type == "moov" }) else { throw failure }
+        for track in try boxes(from: movie.body, to: movie.end) where track.type == "trak" {
+            guard let header = try boxes(from: track.body, to: track.end).first(where: { $0.type == "tkhd" }) else { continue }
+            try file.seek(toOffset: header.body)
+            guard let data = try file.read(upToCount: Int(header.end - header.body)), data.count >= 84 else { throw failure }
+            let matrix = data[data.startIndex] == 1 ? 52 : 40
+            guard data.count >= matrix + 44 else { throw failure }
+            // Sizes are 16.16 fixed point. Sound tracks have none.
+            let width = Int32(truncatingIfNeeded: number(data, matrix + 36, 4)), height = Int32(truncatingIfNeeded: number(data, matrix + 40, 4))
+            guard width > 0, height > 0 else { continue }
+            let one: Int32 = 0x10000
+            func value(_ index: Int) -> Int32 { Int32(truncatingIfNeeded: number(data, matrix + index * 4, 4)) }
+            let current = value(0) == one ? 0 : value(1) == one ? 1 : value(0) == -one ? 2 : value(1) == -one ? 3 : -1
+            guard current >= 0 else { throw failure }
+            let values: [Int32] = switch (exact ?? current + turns) & 3 {
+            case 1: [0, one, 0, -one, 0, 0, height, 0, 0x4000_0000]
+            case 2: [-one, 0, 0, 0, -one, 0, width, height, 0x4000_0000]
+            case 3: [0, -one, 0, one, 0, 0, 0, width, 0x4000_0000]
+            default: [one, 0, 0, 0, one, 0, 0, 0, 0x4000_0000]
+            }
+            try file.seek(toOffset: header.body + UInt64(matrix))
+            try file.write(contentsOf: values.reduce(into: Data()) { data, value in withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) } })
+            return
+        }
+        throw failure
     }
 }
 

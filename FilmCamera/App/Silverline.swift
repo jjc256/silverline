@@ -1248,6 +1248,10 @@ private struct LightTable: View {
                                                 sync.setKeep(frame.id, !sync.keeps(frame.id))
                                             }
                                         }
+                                        if library.canRotate(frame) {
+                                            Button("Rotate right", systemImage: "rotate.right") { Task { await sync.rotate([frame.id], by: 1) } }
+                                            Button("Rotate left", systemImage: "rotate.left") { Task { await sync.rotate([frame.id], by: -1) } }
+                                        }
                                         Button("Delete frame", systemImage: "trash", role: .destructive) {
                                             deletion = [frame.id]
                                             confirmingDeletion = true
@@ -1282,6 +1286,12 @@ private struct LightTable: View {
                     }
                     .buttonStyle(.bordered)
                 }
+                HStack {
+                    Button("Rotate left", systemImage: "rotate.left") { let ids = Array(selection); Task { await sync.rotate(ids, by: -1) } }
+                    Button("Rotate right", systemImage: "rotate.right") { let ids = Array(selection); Task { await sync.rotate(ids, by: 1) } }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!library.frames.contains { selection.contains($0.id) && library.canRotate($0) })
                 if sync.signedIn {
                     Button("Remove downloads", systemImage: "icloud.and.arrow.up") {
                         offloading = Array(selection)
@@ -1318,7 +1328,7 @@ private struct LightTable: View {
                 HStack {
                     ForEach(Array(pair.enumerated()), id: \.element.id) { index, frame in
                         VStack {
-                            FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"), maxPixels: 300)
+                            FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"), maxPixels: 300, turns: frame.turns)
                                 .frame(height: 112)
                             Text(index == 0 ? "First exposure" : "Second exposure").font(.caption)
                         }
@@ -1406,7 +1416,7 @@ private struct LightTable: View {
                 frame.run($0, in: library.directory).appending(path: frame.scanArchived ? Library.thumbnailName : "scan.heic")
             } ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
         return VStack(alignment: .leading, spacing: 5) {
-            FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
+            FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film", turns: frame.turns)
                 .frame(height: 108)
                 .frame(maxWidth: .infinity)
                 .background(.black)
@@ -1510,6 +1520,8 @@ private struct FrameImage: View {
     let url: URL
     let maxPixels: Int
     var fallback = "film"
+    /// The frame's rotation. The file holds it already; passing it here reloads the picture.
+    var turns = 0
 
     var body: some View {
         if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -1568,6 +1580,7 @@ private struct ZoomablePhoto: UIViewRepresentable {
     final class ZoomSurface: UIScrollView, UIScrollViewDelegate {
         private let photo = UIImageView()
         private var lastSize = CGSize.zero
+        private var turns = 0
         var inspect: ((CGPoint) -> Void)?
 
         override init(frame: CGRect) {
@@ -1596,6 +1609,7 @@ private struct ZoomablePhoto: UIViewRepresentable {
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: 4242
                   ] as CFDictionary) else { return }
+            turns = FileRotation.turns(of: source)
             photo.image = UIImage(cgImage: image)
             photo.contentMode = .scaleAspectFit
             setNeedsLayout()
@@ -1633,9 +1647,17 @@ private struct ZoomablePhoto: UIViewRepresentable {
         @objc private func inspectPixel(_ gesture: UITapGestureRecognizer) {
             let point = gesture.location(in: photo)
             guard photo.bounds.contains(point), photo.bounds.width > 0, photo.bounds.height > 0 else { return }
-            inspect?(CGPoint(x: point.x / photo.bounds.width, y: point.y / photo.bounds.height))
+            // Undo the rotation to find the place in the stored scan.
+            var place = CGPoint(x: point.x / photo.bounds.width, y: point.y / photo.bounds.height)
+            for _ in 0..<(turns & 3) { place = CGPoint(x: place.y, y: 1 - place.x) }
+            inspect?(place)
         }
     }
+}
+
+private struct ZoomImage: Identifiable {
+    let url: URL
+    var id: URL { url }
 }
 
 private struct FrameView: View {
@@ -1648,8 +1670,7 @@ private struct FrameView: View {
     @State private var settings = Settings()
     @State private var view = "Positive"
     @State private var inspect: CGPoint?
-    @State private var zoomImage: URL?
-    @State private var showingZoom = false
+    @State private var zoomImage: ZoomImage?
     @State private var microscope = false
     @State private var confirmingDelete = false
     @State private var savingPhoto = false
@@ -1678,7 +1699,7 @@ private struct FrameView: View {
                         result(frame, run: frame.run(runID, in: library.directory))
                     } else {
                         FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"),
-                                   maxPixels: 960, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film")
+                                   maxPixels: 960, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film", turns: frame.turns)
                             .frame(minHeight: 180, maxHeight: 420)
                             .frame(maxWidth: .infinity)
                             .background(.black)
@@ -1733,22 +1754,31 @@ private struct FrameView: View {
         }
         .foregroundStyle(paper)
         .background(ink.ignoresSafeArea())
-        .fullScreenCover(isPresented: $showingZoom) {
-            if let zoomImage {
-                PhotoViewer(url: zoomImage, inspect: zoomImage.lastPathComponent == "scan.heic" &&
-                            FileManager.default.isReadableFile(atPath: zoomImage.deletingLastPathComponent().appending(path: "exposure.bin").path) &&
-                            library.frames.first(where: { $0.id == id })?.displayedStock.isNeutral == false ? { point in
-                    inspect = point
-                    showingZoom = false
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(350))
-                        microscope = true
-                    }
-                } : nil)
-            }
+        // Presenting the picture itself; a separate flag could open the cover before the picture was set.
+        .fullScreenCover(item: $zoomImage) { image in
+            PhotoViewer(url: image.url, inspect: image.url.lastPathComponent == "scan.heic" &&
+                        FileManager.default.isReadableFile(atPath: image.url.deletingLastPathComponent().appending(path: "exposure.bin").path) &&
+                        library.frames.first(where: { $0.id == id })?.displayedStock.isNeutral == false ? { point in
+                inspect = point
+                zoomImage = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    microscope = true
+                }
+            } : nil)
         }
         .navigationTitle("Frame")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let frame = library.frames.first(where: { $0.id == id }) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Rotate left", systemImage: "rotate.left") { Task { await sync.rotate([id], by: -1) } }
+                        .disabled(!library.canRotate(frame) || savingPhoto || sync.state(id) == .downloading)
+                    Button("Rotate right", systemImage: "rotate.right") { Task { await sync.rotate([id], by: 1) } }
+                        .disabled(!library.canRotate(frame) || savingPhoto || sync.state(id) == .downloading)
+                }
+            }
+        }
         .onAppear { sync.viewing.insert(id) }
         .onDisappear { sync.viewing.remove(id); sync.opened(id) }
         .confirmationDialog("Delete this frame?", isPresented: $confirmingDelete, titleVisibility: .visible) {
@@ -1823,7 +1853,7 @@ private struct FrameView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text((stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
             FrameImage(url: frame.folder(in: library.directory).appending(path: Library.thumbnailName), maxPixels: 900,
-                       fallback: frame.input == .video ? "video" : "film")
+                       fallback: frame.input == .video ? "video" : "film", turns: frame.turns)
                 .frame(minHeight: 180, maxHeight: 420)
                 .frame(maxWidth: .infinity)
                 .background(.black)
@@ -1847,7 +1877,7 @@ private struct FrameView: View {
     private func archivedResult(_ frame: Frame, run: URL) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             FrameImage(url: run.appending(path: Library.thumbnailName), maxPixels: 900,
-                       fallback: frame.input == .video ? "video" : "film")
+                       fallback: frame.input == .video ? "video" : "film", turns: frame.turns)
                 .frame(minHeight: 180, maxHeight: 420)
                 .frame(maxWidth: .infinity)
                 .background(.black)
@@ -1883,7 +1913,8 @@ private struct FrameView: View {
                    let data = try? Data(contentsOf: frame.run(finished, in: library.directory).appending(path: "report.json")),
                    let report = try? JSONDecoder().decode(Report.self, from: data),
                    report.width > 0, report.height > 0 {
-                    LabeledContent("Developed scan", value: resolutionLabel(width: report.width, height: report.height))
+                    LabeledContent("Developed scan", value: frame.turns % 2 == 0 ? resolutionLabel(width: report.width, height: report.height)
+                        : resolutionLabel(width: report.height, height: report.width))
                     let zoom = report.capture.digitalZoomFactor ?? 1
                     Text(zoom > 1.01
                          ? "3:2 film crop · \(zoom.formatted(.number.precision(.fractionLength(2))))× digital zoom"
@@ -1902,14 +1933,15 @@ private struct FrameView: View {
 
     private func openPhoto(_ url: URL) {
         guard FileManager.default.isReadableFile(atPath: url.path) else { return }
-        zoomImage = url
-        showingZoom = true
+        zoomImage = ZoomImage(url: url)
     }
 
     private func videoResult(_ frame: Frame, run: URL) -> some View {
         let film = run.appending(path: "film.mov")
         return VStack(alignment: .leading, spacing: 10) {
+            // Rotating edits the film in place, so load it again.
             FilmPlayer(url: film)
+                .id(frame.turns)
                 .frame(height: 300)
                 .background(.black)
             developmentAction(frame)
@@ -1920,10 +1952,10 @@ private struct FrameView: View {
             .buttonStyle(.bordered)
             .disabled(savingPhoto || frame.savedToPhotos)
             Menu("Export", systemImage: "square.and.arrow.up") {
-                ShareLink("Developed film (HEVC)", item: PhotosExport.named("film.mov", in: run, frame: frame.id))
-                ShareLink("First frame scan", item: PhotosExport.named("scan.heic", in: run, frame: frame.id))
+                ShareLink("Developed film (HEVC)", item: PhotosExport.named("film.mov", in: run, frame: frame))
+                ShareLink("First frame scan", item: PhotosExport.named("scan.heic", in: run, frame: frame))
                 if !frame.displayedStock.isNeutral {
-                    ShareLink("First frame negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame.id))
+                    ShareLink("First frame negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame))
                 }
                 ShareLink("Recipe", item: run.appending(path: "recipe.json"))
             }
@@ -1940,7 +1972,7 @@ private struct FrameView: View {
                 let captureDate = frame.input == .video ? frame.date
                     : Developer.captureDate(for: frame, source: frame.original(in: library.directory))
                 try await library.withRetainedDevelopment(frame: frame.id, run: run) {
-                    try await PhotosExport.save(url, as: ExportIdentity(frame: frame.id, run: run), captureDate: captureDate, video: video)
+                    try await PhotosExport.save(url, as: ExportIdentity(frame: frame.id, run: run), turns: frame.turns, captureDate: captureDate, video: video)
                 }
                 do { try library.recordPhotosSave(frame: frame.id, run: run) }
                 catch { library.notice = "Saved to Photos, but the saved status could not be recorded: \(error.localizedDescription)" }
@@ -1967,12 +1999,12 @@ private struct FrameView: View {
             if currentView == "Compare" {
                 HStack(alignment: .top) {
                     VStack {
-                        FrameImage(url: run.appending(path: "linear.jpg"), maxPixels: 720)
+                        FrameImage(url: run.appending(path: "linear.jpg"), maxPixels: 720, turns: frame.turns)
                             .onTapGesture { openPhoto(run.appending(path: "linear.jpg")) }
                         Text("Linear preview")
                     }
                     VStack {
-                        FrameImage(url: run.appending(path: "scan.heic"), maxPixels: 720)
+                        FrameImage(url: run.appending(path: "scan.heic"), maxPixels: 720, turns: frame.turns)
                             .onTapGesture { openPhoto(run.appending(path: "scan.heic")) }
                         Text("Positive scan")
                     }
@@ -1980,7 +2012,7 @@ private struct FrameView: View {
                 .font(.caption)
             } else {
                 let name = currentView == "Negative" ? "negative.jpg" : currentView == "Linear" ? "linear.jpg" : "scan.heic"
-                FrameImage(url: run.appending(path: name), maxPixels: 1450)
+                FrameImage(url: run.appending(path: name), maxPixels: 1450, turns: frame.turns)
                     .frame(maxHeight: 420)
                     .overlay(alignment: .bottomTrailing) {
                         Button {
@@ -2024,14 +2056,14 @@ private struct FrameView: View {
                 }
                 Spacer()
                 Menu("Export", systemImage: "square.and.arrow.up") {
-                    ShareLink("HEIC scan", item: PhotosExport.named("scan.heic", in: run, frame: frame.id))
+                    ShareLink("HEIC scan", item: PhotosExport.named("scan.heic", in: run, frame: frame))
                     if files.isReadableFile(atPath: run.appending(path: "scan.jpg").path) {
-                        ShareLink("JPEG scan", item: PhotosExport.named("scan.jpg", in: run, frame: frame.id))
+                        ShareLink("JPEG scan", item: PhotosExport.named("scan.jpg", in: run, frame: frame))
                     }
                     if files.isReadableFile(atPath: run.appending(path: "scan.tiff").path) {
-                        ShareLink("TIFF scan", item: PhotosExport.named("scan.tiff", in: run, frame: frame.id))
+                        ShareLink("TIFF scan", item: PhotosExport.named("scan.tiff", in: run, frame: frame))
                     }
-                    if hasNegative { ShareLink("Negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame.id)) }
+                    if hasNegative { ShareLink("Negative", item: PhotosExport.named("negative.jpg", in: run, frame: frame)) }
                     if files.isReadableFile(atPath: run.appending(path: "recipe.json").path) {
                         ShareLink("Recipe", item: run.appending(path: "recipe.json"))
                     }
@@ -2207,10 +2239,11 @@ enum PhotosExport {
     /// The same file under a name of its own. Every development is stored as "scan.heic" or
     /// "film.mov", which other apps would see as one repeated photo. This is a second link to
     /// the stored file, so it takes no extra space.
-    static func named(_ file: String, in run: URL, frame: UUID) -> URL {
+    static func named(_ file: String, in run: URL, frame: Frame) -> URL {
         let url = run.appending(path: file), files = FileManager.default
         guard let id = UUID(uuidString: run.lastPathComponent) else { return url }
-        let link = sharing.appending(path: ExportIdentity(frame: frame, run: id).filename(for: file))
+        let identity = ExportIdentity(frame: frame.id, run: id)
+        let link = sharing.appending(path: identity.filename(for: file, turns: frame.turns))
         func number(_ url: URL) -> Int? { (try? files.attributesOfItem(atPath: url.path))?[.systemFileNumber] as? Int }
         guard let stored = number(url) else { return url }
         if number(link) == stored { return link }
@@ -2365,7 +2398,7 @@ enum PhotosExport {
         }
     }
 
-    nonisolated static func save(_ url: URL, as identity: ExportIdentity, captureDate: Date? = nil, video: Bool = false) async throws {
+    nonisolated static func save(_ url: URL, as identity: ExportIdentity, turns: Int = 0, captureDate: Date? = nil, video: Bool = false) async throws {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw FilmError.message("This scan file is unavailable. Redevelop the frame before saving it.")
         }
@@ -2378,7 +2411,7 @@ enum PhotosExport {
             let request = PHAssetCreationRequest.forAsset()
             if let captureDate { request.creationDate = captureDate }
             let options = PHAssetResourceCreationOptions()
-            options.originalFilename = identity.filename(for: url.lastPathComponent)
+            options.originalFilename = identity.filename(for: url.lastPathComponent, turns: turns)
             request.addResource(with: video ? .video : .photo, fileURL: url, options: options)
         }
     }

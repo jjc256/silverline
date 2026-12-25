@@ -284,10 +284,57 @@ import simd
         for name in ["scan.heic", "scan.jpg", "negative.jpg", "linear.jpg", "recipe.json", "report.json"] {
             guard FileManager.default.fileExists(atPath: run.appending(path: name).path) else { throw FilmError.message("Missing \(name).") }
         }
+        // Turning edits the film in place, one step at a time.
+        let turnedURL = run.appending(path: "turned.mov")
+        try FileManager.default.copyItem(at: run.appending(path: "film.mov"), to: turnedURL)
+        for turns in 1...3 {
+            try FileRotation.turn([turnedURL], by: 1, stage: folder.appending(path: "stage"))
+            let turned = AVURLAsset(url: turnedURL), picture = try await turned.loadTracks(withMediaType: .video).first!
+            let transform = try await picture.load(.preferredTransform), natural = try await picture.load(.naturalSize)
+            let shown = CGRect(origin: .zero, size: natural).applying(transform)
+            // The top-left corner moves clockwise around the frame.
+            let corner = CGPoint.zero.applying(transform)
+            let expectedCorner = [CGPoint(x: natural.height, y: 0), CGPoint(x: natural.width, y: natural.height), CGPoint(x: 0, y: natural.width)][turns - 1]
+            guard natural == filmSize, shown.origin == .zero, shown.width == (turns == 2 ? natural.width : natural.height), corner == expectedCorner,
+                  try await turned.loadTracks(withMediaType: .audio).count == 1, try await turned.load(.duration) == film.load(.duration) else {
+                throw FilmError.message("The turned film is wrong: \(transform) \(shown).")
+            }
+        }
+        try FileRotation.turn([turnedURL], by: 1, stage: folder.appending(path: "stage"))
+        guard try Data(contentsOf: turnedURL) == Data(contentsOf: run.appending(path: "film.mov")) else { throw FilmError.message("A full turn changed the film.") }
         let identities = try await film.load(.metadata)
         guard let development = AVMetadataItem.metadataItems(from: identities, filteredByIdentifier: ExportIdentity.movieKey).first,
               try await development.load(.stringValue) == report.id.uuidString else {
             throw FilmError.message("The developed film doesn't carry its development's identity.")
+        }
+        // Turning the original changes how it develops, for rear and mirrored selfie videos alike.
+        for mirrored in [nil, true] as [Bool?] {
+            var start = recipe
+            start.mirrored = mirrored
+            for turns in 1...3 {
+                let plain = try LogVideoDecoder.scene(buffer, recipe: start, zoom: 1, maxLongSide: 4096)
+                let turned = try LogVideoDecoder.scene(buffer, recipe: start.turned(by: turns), zoom: 1, maxLongSide: 4096)
+                let wanted = plain.oriented([.up, .right, .down, .left][turns])
+                func light(_ image: CIImage) -> [SIMD4<Float>] {
+                    var pixels = [SIMD4<Float>](repeating: .zero, count: 32 * 32)
+                    let small = image.transformed(by: .init(translationX: -image.extent.minX, y: -image.extent.minY))
+                        .transformed(by: .init(scaleX: 32 / image.extent.width, y: 32 / image.extent.height))
+                    pixels.withUnsafeMutableBytes { context.render(small, toBitmap: $0.baseAddress!, rowBytes: 512, bounds: CGRect(x: 0, y: 0, width: 32, height: 32), format: .RGBAf, colorSpace: SceneDecoder.linear) }
+                    return pixels
+                }
+                let error = zip(light(turned), light(wanted)).map { simd_length($0 - $1) }.reduce(0, +) / 1024
+                guard turned.extent.size == wanted.extent.size, error < 0.02 else { throw FilmError.message("A turned original develops the wrong way: \(turns) \(error).") }
+            }
+        }
+        let captured = folder.appending(path: "original"), stage = folder.appending(path: "stage")
+        try FileManager.default.createDirectory(at: captured, withIntermediateDirectories: true)
+        let source = captured.appending(path: "Original.mov"), calibration = captured.appending(path: VideoRecipe.filename)
+        try FileManager.default.copyItem(at: movie, to: source)
+        try recipe.write(beside: source)
+        guard try FileRotation.turn([], by: 1, originals: [source, calibration], originalsBy: 1, stage: stage),
+              try VideoRecipe.load(beside: source).rotation == 90,
+              try await AVURLAsset(url: source).loadTracks(withMediaType: .video).first!.load(.preferredTransform).b == 1 else {
+            throw FilmError.message("The original video was not turned.")
         }
         guard let originalAudio = try await asset.loadTracks(withMediaType: .audio).first,
               let developedAudio = try await film.loadTracks(withMediaType: .audio).first else {

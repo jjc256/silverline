@@ -86,6 +86,45 @@ import ImageIO
                 names.insert(identity.filename(for: file))
             }
         }
+        // Turning edits the files in place and keeps their pixels and IDs.
+        let turnRun = UUID(), folder = frame.run(turnRun, in: root), turnIdentity = ExportIdentity(frame: frame.id, run: turnRun)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = try await developer.render(frame: frame, directory: root, run: folder, settings: Settings(),
+            report: Report(id: turnRun, frame: frame.id, stock: neutral, seed: 1, input: .heic, capture: info, settings: Settings(),
+                           engine: Developer.revision, appVersion: "test", os: "test")) { _ in }
+        for file in files {
+            func load(_ url: URL) throws -> CIImage {
+                guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { throw FilmError.message("Unreadable \(file).") }
+                return image
+            }
+            let upright = try load(folder.appending(path: file)), w = upright.extent.width, h = upright.extent.height
+            let context = CIContext()
+            let flat = upright.transformed(by: .identity)
+            var whole = [UInt8](repeating: 0, count: Int(w * h) * 4)
+            context.render(flat, toBitmap: &whole, rowBytes: Int(w) * 4, bounds: flat.extent, format: .RGBA8, colorSpace: SceneDecoder.display)
+            let still = CIImage(bitmapData: Data(whole), bytesPerRow: Int(w) * 4, size: flat.extent.size, format: .RGBA8, colorSpace: SceneDecoder.display)
+            func color(_ image: CIImage, _ x: CGFloat, _ y: CGFloat) -> [Int] {
+                var pixel = [UInt8](repeating: 0, count: 4)
+                context.render(image, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: floor(x), y: floor(y), width: 1, height: 1), format: .RGBA8, colorSpace: SceneDecoder.display)
+                return pixel.prefix(3).map(Int.init)
+            }
+            for turns in 1...3 {
+                // One more turn each time, so this also checks that turns add up.
+                let turned = folder.appending(path: file)
+                try FileRotation.turn([turned], by: 1, stage: root.appending(path: "stage"))
+                let image = try load(turned)
+                precondition(image.extent.width == (turns == 2 ? w : h) && image.extent.height == (turns == 2 ? h : w), "Turned size is wrong.")
+                // CIImage counts y from the bottom. A clockwise turn moves (x, y) to (y, width - x).
+                for (x, y) in [(w * 0.2, h * 0.12), (w * 0.6, h * 0.12), (w * 0.85, h * 0.9)] {
+                    let place = turns == 1 ? (y, w - 1 - x) : turns == 2 ? (w - 1 - x, h - 1 - y) : (h - 1 - y, x)
+                    let error = zip(color(still, x, y), color(image, place.0, place.1)).map { abs($0 - $1) }.max()!
+                    precondition(error <= 12, "\(file) turned \(turns) shows the wrong picture: \(error).")
+                }
+                let source = CGImageSourceCreateWithURL(turned as CFURL, nil)!
+                let exif = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])?[kCGImagePropertyExifDictionary as String] as? [String: Any]
+                precondition(exif?[kCGImagePropertyExifImageUniqueID as String] as? String == turnIdentity.imageID(for: file), "Turning lost the image ID.")
+            }
+        }
         precondition(images.count == 6 && documents.count == 6 && names.count == 6, "Developments share an identity.")
         precondition(sources.count == 1 && dates.count == 1, "Developments lost their shared source or capture date.")
         print("Passed: two developments of one photo have distinct IDs and names, with the same source and capture date.", names.sorted()[0])
