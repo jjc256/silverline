@@ -35,9 +35,9 @@ struct GoogleDriveView: View {
                         Button("Back up now", systemImage: "icloud.and.arrow.up") {
                             if sync.expensive && !sync.useCellular { confirmingCellular = true } else { sync.backUpNow(cellular: false) }
                         }
-                        .disabled(sync.current != nil || !sync.online)
+                        .disabled(!sync.uploading.isEmpty && !sync.waitingForWiFi || !sync.online)
                     } header: { Text("Backup") } footer: {
-                        Text("With automatic backup on, new and changed frames upload on their own, while Silverline is open and overnight while charging on Wi-Fi. Each frame is recorded only after Drive confirms every file's checksum, and only its current version is kept. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
+                        Text("With automatic backup on, new and changed frames upload on their own. Up to 40 frames are queued at a time and continue when you leave Silverline or lock the iPhone, but stop if you swipe it closed in the app switcher. They are fastest while this screen is open, which keeps the iPhone awake. Each frame is recorded only after Drive confirms every file's checksum, and only its current version is kept. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
                     }
                     Section {
                         Toggle("Optimize iPhone Storage", isOn: $sync.optimize)
@@ -56,6 +56,11 @@ struct GoogleDriveView: View {
                     Button("Portable backups via Files", systemImage: "folder") { showingFiles = true }
                 } footer: { Text("Restores .slframe backups made with earlier versions of Silverline.") }
             }
+            // Uploads are fastest with the app open, so the screen stays on while this is showing.
+            .onChange(of: sync.uploading.isEmpty || sync.waitingForWiFi, initial: true) { _, idle in
+                UIApplication.shared.isIdleTimerDisabled = !idle || library.active != nil
+            }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = library.active != nil || library.photosCheckProgress != nil }
             .navigationTitle("Google Drive")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
@@ -93,8 +98,9 @@ struct DriveSyncSummary: View {
         if !sync.signedIn { return sync.connecting ? "Connecting to Google Drive…" : "Not backed up · sign in to Google Drive" }
         if let reading = sync.reading { return reading.total == 0 ? "Checking Google Drive…" : "Checking Google Drive · \(reading.done) of \(reading.total)" }
         if !sync.online { return "Offline · \(sync.remaining) waiting to back up" }
-        if sync.current != nil { return "Backing up · \(sync.remaining) left" }
         if sync.waitingForWiFi { return "Waiting for Wi-Fi · \(sync.remaining) to back up" }
+        if let checking = sync.checking, !sync.uploading.isEmpty { return "Queueing uploads · \(checking.done) of \(checking.total). Keep Silverline open." }
+        if !sync.uploading.isEmpty { return "Backing up · \(sync.remaining) left" }
         if !sync.automatic, sync.remaining > 0 { return "Automatic backup off · \(sync.remaining) not backed up" }
         if sync.failures > 0 { return sync.message ?? "\(sync.failures) frames could not be backed up" }
         if let cleaning = sync.cleaning { return "Removing old backup files · \(cleaning.done) of \(cleaning.total)" }

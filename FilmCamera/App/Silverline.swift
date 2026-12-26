@@ -59,6 +59,7 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
                 if phase == .background { sync.enteredBackground() }
             }
         }
+        .backgroundTask(.urlSession(DriveTransfers.sessionIdentifier)) { await sync.uploadsFinished() }
     }
     private static var libraryDirectory: URL {
         #if DEBUG

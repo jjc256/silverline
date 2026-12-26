@@ -347,6 +347,28 @@ actor FakeDrive: DriveStore {
             try? manager.removeItem(at: stage)
         }
 
+        // Frames backed up at the same time merge into one listing, and a file they share goes up once.
+        let busy = FakeDrive()
+        let together = DriveFrameBackup(store: busy, cache: nil)
+        guard let start = try await together.library(create: true) else { throw FilmError.message("No library.") }
+        var merged = start
+        try await withThrowingTaskGroup(of: DriveFrameBackup.BackupResult.self) { group in
+            for item in prepared { group.addTask { try await together.backup(item, in: start) } }
+            for try await result in group { precondition(merged.add(result), "A merged frame was incomplete.") }
+        }
+        let distinct = Set(prepared.flatMap { $0.header.entries.map(\.sha256) }).count
+        let sent = await busy.uploadCount()
+        precondition(sent == distinct + prepared.count, "Sent \(sent) files for \(distinct) distinct ones and \(prepared.count) records.")
+        let listed = try await together.library(create: false)
+        precondition(merged.versions.count == prepared.count && listed?.versions.count == prepared.count && listed?.versions.allSatisfy(\.complete) == true)
+        // A shared file deleted during the backup leaves the frame incomplete, never silently backed up.
+        var gone = start
+        let whole = try await together.backup(prepared[0], in: merged)
+        precondition(whole.skipped)
+        let orphaned = merged.versions.first { $0.header.frameID == prepared[0].header.frameID }
+        let dangling = DriveFrameBackup.BackupResult(library: start, filesUploaded: 0, bytesUploaded: 0, skipped: false, version: orphaned)
+        precondition(!gone.add(dangling) && gone.current(prepared[0].header) == nil, "A frame with missing files counted as backed up.")
+
         // A corrupted upload is rejected before the frame version is committed.
         let fresh = FakeDrive()
         let freshService = DriveFrameBackup(store: fresh, cache: nil)

@@ -138,8 +138,28 @@ enum FrameBackup {
         }
     }
 
-    static let digests = DigestCache(url: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-        .appending(path: "Silverline").appending(path: "FileDigests.json"))
+    static let digests = DigestCache(url: kept("FileDigests.json", cached: "Silverline/FileDigests.json"))
+
+    /// Where the backup keeps what it can rebuild but needs quickly. iOS empties Caches when
+    /// it likes, and rebuilding this used up the short time a background wake allows, so on
+    /// the iPhone it lives in Application Support, left out of device backups. `cached` is
+    /// its earlier place in Caches.
+    static func kept(_ name: String, cached: String) -> URL? {
+        let manager = FileManager.default
+        let old = manager.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: cached)
+        #if os(iOS)
+        var folder = URL.applicationSupportDirectory.appending(path: "DriveIndex", directoryHint: .isDirectory)
+        try? manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
+        let url = folder.appending(path: name)
+        if let old, !manager.fileExists(atPath: url.path) { try? manager.moveItem(at: old, to: url) }
+        return url
+        #else
+        return old
+        #endif
+    }
 
     /// Working buffers a development leaves for the Microscope. Redeveloping recreates
     /// them exactly, and the app hides the Microscope when they are absent.

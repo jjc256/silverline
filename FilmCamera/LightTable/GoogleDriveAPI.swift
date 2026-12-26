@@ -15,6 +15,22 @@ struct DriveFile: Codable, Sendable {
     func matches(_ entry: FrameBackup.Entry) -> Bool {
         size.flatMap(Int64.init) == entry.bytes && sha256Checksum?.lowercased() == entry.sha256
     }
+
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { value in
+            let text = try value.singleValueContainer().decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: text) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let date = formatter.date(from: text) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: value.codingPath, debugDescription: "Invalid date"))
+            }
+            return date
+        }
+        return decoder
+    }()
 }
 
 struct DriveFrameManifest: Codable, Sendable {
@@ -42,6 +58,20 @@ struct DriveLibrary: Sendable {
     func blob(for entry: FrameBackup.Entry, preferred: String? = nil) -> DriveFile? {
         let matches = blobs[entry.sha256, default: []].filter { $0.matches(entry) }
         return matches.first { $0.id == preferred } ?? matches.first
+    }
+
+    /// Adds a frame's backup to a listing that may have changed since the backup began.
+    /// Returns false when a file it relies on has been deleted meanwhile.
+    mutating func add(_ result: DriveFrameBackup.BackupResult) -> Bool {
+        for (sha, object) in result.objects where !blobs[sha, default: []].contains(where: { $0.id == object.id }) {
+            blobs[sha, default: []].append(object)
+        }
+        guard let version = result.version else { return true }
+        let complete = version.header.entries.allSatisfy { blob(for: $0) != nil }
+        if !versions.contains(where: { $0.id == version.id }) {
+            versions.insert(DriveFrameVersion(id: version.id, manifest: version.manifest, complete: complete), at: 0)
+        }
+        return complete
     }
 }
 
@@ -78,18 +108,90 @@ extension DriveLibrary {
     }
 }
 
+/// A failure worth retrying: the connection dropped, or Drive is busy.
+private struct DriveInterruption: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Limits how many small requests run at once.
+private actor RequestGate {
+    private var free: Int
+    private var queue: [CheckedContinuation<Void, Never>] = []
+    init(_ limit: Int) { free = limit }
+    nonisolated func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        await enter()
+        do {
+            let result = try await operation()
+            await leave()
+            return result
+        } catch { await leave(); throw error }
+    }
+    private func enter() async {
+        if free > 0 { free -= 1 } else { await withCheckedContinuation { queue.append($0) } }
+    }
+    private func leave() {
+        if queue.isEmpty { free += 1 } else { queue.removeFirst().resume() }
+    }
+}
+
 actor GoogleDriveAPI: DriveStore {
     private let token: @Sendable () async throws -> String
+    /// Whether uploads may use cellular data right now.
+    private let cellular: @Sendable () async -> Bool
+    private let account: String
+    private let transfers: DriveTransfers
     private let session: URLSession
-    private let baseURL = URL(string: "https://www.googleapis.com/drive/v3/")!
-    private let uploadURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files")!
+    private let baseURL: URL
+    private let uploadURL: URL
+    private let retryDelay: Duration
+    private let small = RequestGate(6)
+    /// Queueing the whole library asks Drive about many large files at once.
+    private let asking = RequestGate(6)
     private let fields = "id,name,mimeType,size,sha256Checksum,appProperties,createdTime"
-    private let chunkBytes = 8 * 1024 * 1024
     private let singleRequestBytes = 5 * 1024 * 1024
+    /// Tries in a row without any progress before a request fails.
+    private static let attempts = 6
 
-    init(token: @escaping @Sendable () async throws -> String, session: URLSession = .shared) {
+    init(account: String, transfers: DriveTransfers, session: URLSession = .shared,
+         host: URL = URL(string: "https://www.googleapis.com")!, retryDelay: Duration = .seconds(1),
+         cellular: @escaping @Sendable () async -> Bool = { true }, token: @escaping @Sendable () async throws -> String) {
         self.token = token
+        self.cellular = cellular
+        self.account = account
+        self.transfers = transfers
         self.session = session
+        self.retryDelay = retryDelay
+        baseURL = host.appending(path: "drive/v3/")
+        uploadURL = host.appending(path: "upload/drive/v3/files")
+    }
+
+    /// Repeats an operation that failed for a passing reason, waiting longer each time.
+    private func retrying<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
+        var attempt = 1
+        while true {
+            do { return try await operation() } catch {
+                guard attempt < Self.attempts, Self.passing(error) else { throw error }
+                try await pause(attempt)
+                attempt += 1
+            }
+        }
+    }
+
+    private func pause(_ attempt: Int) async throws {
+        try await Task.sleep(for: retryDelay * (Double(1 << min(attempt - 1, 5)) * Double.random(in: 0.75...1.25)))
+    }
+
+    private static func passing(_ error: Error) -> Bool {
+        if error is DriveInterruption { return true }
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .badServerResponse, .secureConnectionFailed, .dataNotAllowed, .backgroundSessionWasDisconnected, .unknown: return true
+        // Transfers are cancelled to restart them, such as when the cellular setting changes.
+        case .cancelled: return !Task.isCancelled
+        default: return false
+        }
     }
 
     private func url(_ base: URL, query: [String: String]) -> URL {
@@ -105,31 +207,25 @@ actor GoogleDriveAPI: DriveStore {
         return request
     }
 
-    private let decoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { value in
-            let text = try value.singleValueContainer().decode(String.self)
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: text) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            guard let date = formatter.date(from: text) else {
-                throw DecodingError.dataCorrupted(.init(codingPath: value.codingPath, debugDescription: "Invalid date"))
-            }
-            return date
-        }
-        return decoder
-    }()
+    /// Drive reports short-term rate limits as 403, like lasting refusals.
+    private static func limited(_ data: Data) -> Bool {
+        struct Reply: Decodable { struct Failure: Decodable { struct Item: Decodable { let reason: String? }; let errors: [Item]? }; let error: Failure }
+        let reasons = (try? JSONDecoder().decode(Reply.self, from: data))?.error.errors?.compactMap(\.reason) ?? []
+        return reasons.contains { $0 == "rateLimitExceeded" || $0 == "userRateLimitExceeded" }
+    }
 
     private func checked(_ response: URLResponse, data: Data, allowed: Set<Int> = [200, 201, 204]) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else { throw FilmError.message("Google Drive returned an invalid response.") }
         guard allowed.contains(http.statusCode) else {
             // Do not surface response bodies containing account identifiers or secrets.
             switch http.statusCode {
+            case 408, 429, 500...599: throw DriveInterruption(message: http.statusCode == 429
+                ? "Google Drive is temporarily limiting requests. Retry the backup later."
+                : "Google Drive returned HTTP \(http.statusCode). Retry the operation.")
+            case 403 where Self.limited(data): throw DriveInterruption(message: "Google Drive is temporarily limiting requests. Retry the backup later.")
             case 401: throw FilmError.message("Google sign-in expired. Sign in again and retry.")
             case 403: throw FilmError.message("Google Drive refused the request. Check app access and available Drive storage.")
             case 404: throw FilmError.message("A Google Drive backup file is missing or inaccessible.")
-            case 429: throw FilmError.message("Google Drive is temporarily limiting requests. Retry the backup later.")
             default: throw FilmError.message("Google Drive returned HTTP \(http.statusCode). Retry the operation.")
             }
         }
@@ -142,10 +238,13 @@ actor GoogleDriveAPI: DriveStore {
         repeat {
             var parameters = ["q": query, "spaces": "drive", "pageSize": "1000", "fields": "nextPageToken,files(\(fields))"]
             if let pageToken { parameters["pageToken"] = pageToken }
-            let req = try await request(url(baseURL.appendingPathComponent("files"), query: parameters))
-            let (data, response) = try await session.data(for: req)
-            _ = try checked(response, data: data)
-            let page = try decoder.decode(Page.self, from: data)
+            let address = url(baseURL.appendingPathComponent("files"), query: parameters)
+            let data = try await retrying {
+                let (data, response) = try await session.data(for: request(address))
+                _ = try checked(response, data: data)
+                return data
+            }
+            let page = try DriveFile.decoder.decode(Page.self, from: data)
             result.append(contentsOf: page.files)
             pageToken = page.nextPageToken
             try Task.checkCancellation()
@@ -166,11 +265,11 @@ actor GoogleDriveAPI: DriveStore {
         req.httpBody = try JSONEncoder().encode(Metadata(name: name, mimeType: "application/vnd.google-apps.folder", parents: parent.map { [$0] }, appProperties: properties))
         let (data, response) = try await session.data(for: req)
         _ = try checked(response, data: data)
-        return try decoder.decode(DriveFile.self, from: data)
+        return try DriveFile.decoder.decode(DriveFile.self, from: data)
     }
 
     private func verified(_ data: Data, expectedBytes: Int64, expectedSHA256: String) throws -> DriveFile {
-        let uploaded = try decoder.decode(DriveFile.self, from: data)
+        let uploaded = try DriveFile.decoder.decode(DriveFile.self, from: data)
         guard uploaded.size.flatMap(Int64.init) == expectedBytes, uploaded.sha256Checksum?.lowercased() == expectedSHA256 else {
             throw FilmError.message("Drive's checksum did not match the original file. The frame was not committed.")
         }
@@ -178,71 +277,159 @@ actor GoogleDriveAPI: DriveStore {
     }
 
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile {
+        let metadata = try JSONEncoder().encode(Metadata(name: name, mimeType: "application/octet-stream", parents: [parent], appProperties: properties))
         // Small files go up in one request instead of opening a resumable session first.
         if expectedBytes <= Int64(singleRequestBytes) {
-            let content = try Data(contentsOf: file)
-            guard content.count == Int(expectedBytes) else { throw FilmError.message("A file changed during backup. Retry it.") }
-            let boundary = "silverline-\(UUID().uuidString)"
-            var body = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
-            body += try JSONEncoder().encode(Metadata(name: name, mimeType: "application/octet-stream", parents: [parent], appProperties: properties))
-            body += Data("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
-            body += content
-            body += Data("\r\n--\(boundary)--\r\n".utf8)
-            var req = try await request(url(uploadURL, query: ["uploadType": "multipart", "fields": fields]), method: "POST")
-            req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            let (data, response) = try await session.upload(for: req, from: body)
-            _ = try checked(response, data: data)
-            return try verified(data, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256)
+            return try await small.run {
+                try await self.retrying { try await self.uploadSmall(file: file, metadata: metadata, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256) }
+            }
         }
+        // Tries count only while nothing arrives, so a long upload survives many drops.
+        var attempt = 1, received: Int64 = 0
+        while true {
+            do {
+                return try await uploadLarge(file: file, metadata: metadata, parent: parent, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256) { offset in
+                    if offset > received { received = offset; attempt = 1 }
+                }
+            } catch {
+                guard attempt < Self.attempts, Self.passing(error) else { throw error }
+                try await pause(attempt)
+                attempt += 1
+            }
+        }
+    }
+
+    private func uploadSmall(file: URL, metadata: Data, expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile {
+        let content = try Data(contentsOf: file)
+        guard content.count == Int(expectedBytes) else { throw FilmError.message("A file changed during backup. Retry it.") }
+        let boundary = "silverline-\(UUID().uuidString)"
+        var body = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+        body += metadata
+        body += Data("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
+        body += content
+        body += Data("\r\n--\(boundary)--\r\n".utf8)
+        var req = try await request(url(uploadURL, query: ["uploadType": "multipart", "fields": fields]), method: "POST")
+        req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.upload(for: req, from: body)
+        _ = try checked(response, data: data)
+        return try verified(data, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256)
+    }
+
+    private enum Progress { case finished(Data), received(Int64), expired }
+
+    /// Asks Drive how much of an upload it has.
+    private func progress(_ record: DriveTransfers.Record) async throws -> Progress {
+        // The session address authorizes the request; no sign-in token is needed.
+        var req = URLRequest(url: record.target, timeoutInterval: 60)
+        req.httpMethod = "PUT"
+        req.setValue("bytes */\(record.bytes)", forHTTPHeaderField: "Content-Range")
+        let (data, response) = try await session.upload(for: req, from: Data())
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        switch http.statusCode {
+        case 200, 201: return .finished(data)
+        case 308:
+            let next = (http.value(forHTTPHeaderField: "Range")?.split(separator: "-").last.flatMap { Int64($0) } ?? -1) + 1
+            return next < record.bytes ? .received(next) : .expired
+        case 408, 429, 500...599: throw DriveInterruption(message: "Google Drive returned HTTP \(http.statusCode). Retry the operation.")
+        default: return .expired
+        }
+    }
+
+    private func open(metadata: Data, parent: String, bytes: Int64) async throws -> DriveTransfers.Record {
         var opening = try await request(url(uploadURL, query: ["uploadType": "resumable", "fields": fields]), method: "POST")
         opening.setValue("application/json", forHTTPHeaderField: "Content-Type")
         opening.setValue("application/octet-stream", forHTTPHeaderField: "X-Upload-Content-Type")
-        opening.setValue(String(expectedBytes), forHTTPHeaderField: "X-Upload-Content-Length")
-        opening.httpBody = try JSONEncoder().encode(Metadata(name: name, mimeType: "application/octet-stream", parents: [parent], appProperties: properties))
-        let (openingData, openingResponse) = try await session.data(for: opening)
-        let http = try checked(openingResponse, data: openingData)
-        guard let raw = http.value(forHTTPHeaderField: "Location"), let target = URL(string: raw), target.scheme == "https",
-              let host = target.host, host == "www.googleapis.com" || host == "upload.googleapis.com" else { throw FilmError.message("Google Drive did not provide a valid upload session.") }
-        let input = try FileHandle(forReadingFrom: file)
-        defer { try? input.close() }
-        var offset: Int64 = 0
-        // An empty file still needs a final PUT.
-        repeat {
-            try Task.checkCancellation()
-            let bytes = Int(min(Int64(chunkBytes), expectedBytes - offset))
-            try input.seek(toOffset: UInt64(offset))
-            let chunk = try input.read(upToCount: bytes) ?? Data()
-            guard chunk.count == bytes else { throw FilmError.message("A file changed during backup. Retry it.") }
-            var req = try await request(target, method: "PUT")
-            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            req.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
-            if expectedBytes > 0 { req.setValue("bytes \(offset)-\(offset + Int64(bytes) - 1)/\(expectedBytes)", forHTTPHeaderField: "Content-Range") }
-            let (data, response) = try await session.upload(for: req, from: chunk)
-            let received = try checked(response, data: data, allowed: [200, 201, 308])
-            if received.statusCode != 308 {
-                return try verified(data, expectedBytes: expectedBytes, expectedSHA256: expectedSHA256)
+        opening.setValue(String(bytes), forHTTPHeaderField: "X-Upload-Content-Length")
+        opening.httpBody = metadata
+        let (data, response) = try await session.data(for: opening)
+        let http = try checked(response, data: data)
+        guard let raw = http.value(forHTTPHeaderField: "Location"), let target = URL(string: raw), target.scheme == uploadURL.scheme,
+              let host = target.host, host == uploadURL.host || host == "upload.googleapis.com" else { throw FilmError.message("Google Drive did not provide a valid upload session.") }
+        return DriveTransfers.Record(account: account, bytes: bytes, parent: parent, target: target, opened: Date())
+    }
+
+    /// A file that finished uploading while the app was not waiting, if it is still in Drive.
+    private func stored(_ id: String) async throws -> Data? {
+        struct State: Decodable { let trashed: Bool? }
+        let req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["fields": fields + ",trashed"]))
+        let (data, response) = try await session.data(for: req)
+        let http = try checked(response, data: data, allowed: [200, 404])
+        guard http.statusCode == 200, try JSONDecoder().decode(State.self, from: data).trashed != true else { return nil }
+        return data
+    }
+
+    /// Continues or starts one large upload. All bytes not yet in Drive go in a single
+    /// request, which iOS can finish while the app is suspended.
+    private func uploadLarge(file: URL, metadata: Data, parent: String, expectedBytes: Int64, expectedSHA256 sha: String,
+                             received: (Int64) -> Void) async throws -> DriveFile {
+        func finish(_ data: Data) throws -> DriveFile {
+            transfers.forget(sha)
+            return try verified(data, expectedBytes: expectedBytes, expectedSHA256: sha)
+        }
+        func settle(_ reply: DriveTransfers.Reply) throws -> DriveFile {
+            switch reply.response.statusCode {
+            case 200, 201: return try finish(reply.data)
+            case 308: break
+            // Drive no longer accepts this session; the next try opens another.
+            case 400...499 where reply.response.statusCode != 408 && reply.response.statusCode != 429 && !Self.limited(reply.data): transfers.forget(sha)
+            default: break
             }
-            let range = received.value(forHTTPHeaderField: "Range")
-            let last = range?.split(separator: "-").last.flatMap { Int64($0) } ?? -1
-            let next = last + 1
-            guard next > offset, next <= expectedBytes else { throw FilmError.message("Upload stopped before Drive acknowledged the file. Retry to continue the backup.") }
-            offset = next
-        } while offset < expectedBytes
-        throw FilmError.message("Drive did not confirm that the upload finished.")
+            throw DriveInterruption(message: "Upload stopped before Drive confirmed the file (HTTP \(reply.response.statusCode)). Retry to continue the backup.")
+        }
+        if let running = await transfers.running(sha) { return try settle(try await transfers.wait(for: running)) }
+
+        var record = transfers.record(sha, account: account, bytes: expectedBytes, parent: parent)
+        if let done = record?.finished {
+            if let data = try await asking.run({ try await self.stored(done.id) }) { return try finish(data) }
+            transfers.forget(sha)
+            record = nil
+        }
+        var offset: Int64 = 0
+        if let known = record {
+            switch try await asking.run({ try await self.progress(known) }) {
+            case .finished(let data): return try finish(data)
+            case .received(let bytes): offset = bytes; received(bytes)
+            case .expired: transfers.forget(sha); record = nil
+            }
+        }
+        var source = file
+        if offset > 0 {
+            if let tail = try transfers.tail(of: file, sha: sha, from: offset, bytes: expectedBytes) { source = tail }
+            else { transfers.forget(sha); record = nil; offset = 0 }
+        }
+        defer { transfers.removeTail(sha) }
+        let upload: DriveTransfers.Record
+        if let record { upload = record } else {
+            upload = try await asking.run { try await self.open(metadata: metadata, parent: parent, bytes: expectedBytes) }
+            transfers.remember(sha, upload)
+        }
+        var current = file
+        current.removeAllCachedResourceValues()
+        guard try current.resourceValues(forKeys: [.fileSizeKey]).fileSize == Int(expectedBytes) else { throw FilmError.message("A file changed during backup. Retry it.") }
+        var req = URLRequest(url: upload.target, timeoutInterval: 120)
+        req.httpMethod = "PUT"
+        req.allowsExpensiveNetworkAccess = await cellular()
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("bytes \(offset)-\(expectedBytes - 1)/\(expectedBytes)", forHTTPHeaderField: "Content-Range")
+        return try settle(try await transfers.send(sha, file: source, request: req))
     }
 
     func delete(id: String) async throws {
-        let req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: [:]), method: "DELETE")
-        let (data, response) = try await session.data(for: req)
-        _ = try checked(response, data: data, allowed: [200, 204, 404])
+        let address = url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: [:])
+        try await retrying {
+            let (data, response) = try await session.data(for: request(address, method: "DELETE"))
+            _ = try checked(response, data: data, allowed: [200, 204, 404])
+        }
     }
 
     func download(id: String, to destination: URL) async throws {
-        let req = try await request(url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"]))
-        let (temporary, response) = try await session.download(for: req)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        _ = try checked(response, data: Data())
-        try FileManager.default.moveItem(at: temporary, to: destination)
+        let address = url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"])
+        try await retrying {
+            let (temporary, response) = try await session.download(for: request(address))
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            _ = try checked(response, data: Data())
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        }
     }
 }
 
@@ -256,9 +443,7 @@ actor DriveFrameBackup {
         self.cache = cache
     }
 
-    static var defaultCache: URL? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: "DriveVersions", directoryHint: .isDirectory)
-    }
+    static var defaultCache: URL? { FrameBackup.kept("DriveVersions", cached: "DriveVersions") }
 
     private static func manifest(_ data: Data, for file: DriveFile) -> DriveFrameManifest? {
         guard file.size.flatMap({ Int($0) }) == data.count, file.sha256Checksum?.lowercased() == FrameBackup.digest(data),
@@ -346,7 +531,38 @@ actor DriveFrameBackup {
         return library
     }
 
-    struct BackupResult: Sendable { let library: DriveLibrary; let filesUploaded: Int; let bytesUploaded: Int64; let skipped: Bool }
+    struct BackupResult: Sendable {
+        let library: DriveLibrary
+        let filesUploaded: Int
+        let bytesUploaded: Int64
+        let skipped: Bool
+        /// What this backup added, for merging with other frames backed up at the same time.
+        var objects: [(sha: String, file: DriveFile)] = []
+        var version: DriveFrameVersion?
+    }
+
+    /// Uploads in progress by SHA-256. Frames backed up at the same time can share a file,
+    /// such as a restored copy's original, which goes up once.
+    private var uploading: [String: (id: UUID, task: Task<DriveFile, Error>)] = [:]
+
+    private func upload(_ entry: FrameBackup.Entry, from source: URL, to folder: String) async throws -> DriveFile {
+        while let other = uploading[entry.sha256] {
+            if let object = try? await other.task.value { return object }
+            // The other frame's copy failed; this frame tries its own.
+            if uploading[entry.sha256]?.id == other.id { uploading[entry.sha256] = nil }
+        }
+        let store = self.store, properties = [tag: blobKind, "sha256": entry.sha256]
+        let task = Task {
+            let object = try await store.upload(file: source, name: "\(entry.sha256)-\((entry.path as NSString).lastPathComponent)", parent: folder,
+                                                properties: properties, expectedBytes: entry.bytes, expectedSHA256: entry.sha256)
+            guard object.matches(entry) else { throw FilmError.message("A Drive object could not be verified.") }
+            return object
+        }
+        let id = UUID()
+        uploading[entry.sha256] = (id, task)
+        defer { if uploading[entry.sha256]?.id == id { uploading[entry.sha256] = nil } }
+        return try await task.value
+    }
 
     func backup(_ prepared: FrameBackup.Prepared, in current: DriveLibrary) async throws -> BackupResult {
         var library = current
@@ -359,9 +575,12 @@ actor DriveFrameBackup {
             if let existing = library.blob(for: entry) { references[entry.sha256] = existing.id }
             else if !missing.contains(where: { $0.sha256 == entry.sha256 }) { missing.append(entry) }
         }
+        // Largest first, so iOS has the files it can send on its own as early as possible.
+        missing.sort { $0.bytes > $1.bytes }
         // Upload a few objects at once; each is verified independently, and the
         // version below is written only after all of them succeed.
-        let store = self.store, folder = prepared.folder, dataFolder = library.dataFolder, tag = self.tag, kind = blobKind
+        let folder = prepared.folder, dataFolder = library.dataFolder
+        var objects: [(sha: String, file: DriveFile)] = []
         let record = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: record) }
         try prepared.record.write(to: record, options: .atomic)
@@ -370,17 +589,14 @@ actor DriveFrameBackup {
             func launch() {
                 guard let entry = pending.popFirst() else { return }
                 group.addTask {
-                    let name = (entry.path as NSString).lastPathComponent
                     let source = entry.path == "frame.json" ? record : folder.appending(path: entry.path)
-                    let object = try await store.upload(file: source, name: "\(entry.sha256)-\(name)", parent: dataFolder,
-                        properties: [tag: kind, "sha256": entry.sha256], expectedBytes: entry.bytes, expectedSHA256: entry.sha256)
-                    guard object.matches(entry) else { throw FilmError.message("A Drive object could not be verified.") }
-                    return (entry, object)
+                    return (entry, try await self.upload(entry, from: source, to: dataFolder))
                 }
             }
             for _ in 0..<Self.parallelUploads { launch() }
             while let (entry, object) = try await group.next() {
                 library.blobs[entry.sha256, default: []].append(object)
+                objects.append((entry.sha256, object))
                 references[entry.sha256] = object.id
                 uploaded += 1; total += entry.bytes
                 launch()
@@ -398,8 +614,9 @@ actor DriveFrameBackup {
         let version = try await store.upload(file: temporary, name: name, parent: library.root,
             properties: [tag: frameKind, "frameID": prepared.header.frameID.uuidString, "fingerprint": prepared.header.fingerprint], expectedBytes: bytes, expectedSHA256: sha)
         if let written = try? Data(contentsOf: temporary) { remember(written, for: version) }
-        library.versions.insert(DriveFrameVersion(id: version.id, manifest: manifest, complete: true), at: 0)
-        return BackupResult(library: library, filesUploaded: uploaded, bytesUploaded: total, skipped: false)
+        let added = DriveFrameVersion(id: version.id, manifest: manifest, complete: true)
+        library.versions.insert(added, at: 0)
+        return BackupResult(library: library, filesUploaded: uploaded, bytesUploaded: total, skipped: false, objects: objects, version: added)
     }
 
     /// The backed-up frame record of a version, without downloading its other files.
