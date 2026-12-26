@@ -653,17 +653,38 @@ enum LogVideoDecoder {
 
     /// A small upright preview of the first frame.
     static func poster(movie: URL, recipe: VideoRecipe, zoom: Double) async -> Data? {
-        let asset = AVURLAsset(url: movie)
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let reader = try? AVAssetReader(asset: asset) else { return nil }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: VideoLog.pixelFormat])
-        guard reader.canAdd(output) else { return nil }
-        reader.add(output)
-        guard reader.startReading(), let sample = output.copyNextSampleBuffer(),
-              let buffer = CMSampleBufferGetImageBuffer(sample),
-              let image = try? scene(buffer, recipe: recipe, zoom: zoom, maxLongSide: 480) else { return nil }
-        reader.cancelReading()
+        guard let image = try? await firstFrame(of: movie, { try scene($0, recipe: recipe, zoom: zoom, maxLongSide: 480) }) else { return nil }
         return SceneDecoder.thumbnail(image)
+    }
+
+    /// Decodes only the first frame of a recording.
+    static func firstFrame(of movie: URL, _ body: @Sendable (CVPixelBuffer) throws -> CIImage) async throws -> CIImage {
+        let asset = AVURLAsset(url: movie)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw FilmError.message("The original video has no picture track.")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: VideoLog.pixelFormat])
+        guard reader.canAdd(output) else { throw FilmError.message("The original video cannot be read.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? FilmError.message("The original video cannot be read.") }
+        defer { reader.cancelReading() }
+        while let sample = output.copyNextSampleBuffer() {
+            if let buffer = CMSampleBufferGetImageBuffer(sample) { return try body(buffer) }
+        }
+        throw reader.error ?? FilmError.message("The original video contains no frames.")
+    }
+
+    /// The scene that goes on film for one frame, the same in a preview as in the full development.
+    /// `closer` is how much further than `zoom` this frame is zoomed in, or nil when the take never zooms.
+    static func filmScene(_ buffer: CVPixelBuffer, recipe: VideoRecipe, zoom: Double, closer: Double?,
+                          stabilization: VideoStabilization?, at index: Int, settings: Settings) throws -> CIImage {
+        var image = try scene(buffer, recipe: recipe, zoom: zoom, maxLongSide: closer == nil ? 1920 : .greatestFiniteMagnitude)
+        image = SceneDecoder.denoiseVideo(image, noiseReduction: settings.rawNoiseReduction)
+        if let closer {
+            image = VideoStabilization.reframe(image, closer: closer, stabilization: stabilization, at: index, maxLongSide: 1920)
+        } else if let stabilization { image = stabilization.apply(image, at: index) }
+        return SceneDecoder.renderedRAW(image, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
     }
 }
 

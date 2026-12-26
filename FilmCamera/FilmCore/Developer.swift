@@ -969,18 +969,14 @@ extension Developer {
                     let duration = CMSampleBufferGetDuration(sample)
                     readIndex += 1
                     if clipStart == nil { clipStart = time }
-                    let closer = zooming ? recipe.zoom(at: CMTimeSubtract(time, clipStart ?? time).seconds, initial: initialZoom) / zoom : 1
+                    let closer = zooming ? recipe.zoom(at: CMTimeSubtract(time, clipStart ?? time).seconds, initial: initialZoom) / zoom : nil
                     // The decoder owns a retained pixel buffer until it has copied the
                     // scene into independent linear storage. It never writes the buffer.
                     nonisolated(unsafe) let retained = pixels
                     return Task.detached {
                         try Task.checkCancellation()
-                        var scene = try LogVideoDecoder.scene(retained, recipe: recipe, zoom: zoom, maxLongSide: zooming ? .greatestFiniteMagnitude : 1920)
-                        scene = SceneDecoder.denoiseVideo(scene, noiseReduction: settings.rawNoiseReduction)
-                        if zooming {
-                            scene = VideoStabilization.reframe(scene, closer: closer, stabilization: stabilizationPlan, at: position, maxLongSide: 1920)
-                        } else if let stabilizationPlan { scene = stabilizationPlan.apply(scene, at: position) }
-                        scene = SceneDecoder.renderedRAW(scene, rawColor: settings.rawColor ?? SceneDecoder.defaultRawColor)
+                        let scene = try LogVideoDecoder.filmScene(retained, recipe: recipe, zoom: zoom, closer: closer,
+                                                                  stabilization: stabilizationPlan, at: position, settings: settings)
                         return VideoInput(index: position, time: time, duration: duration, scene: scene)
                     }
                 }
@@ -1106,6 +1102,31 @@ extension Developer {
             try? Self.writeReport(report, to: reportURL)
             throw error
         }
+    }
+
+    /// Develops only a video's first frame, to judge the stock and settings before committing to the
+    /// whole clip. It matches the film's first frame except for stabilization, which needs every frame.
+    func previewVideo(frame: Frame, directory: URL, settings: Settings, to url: URL, sourceOverride: URL? = nil) async throws {
+        let original = sourceOverride ?? frame.original(in: directory)
+        let recipe = try VideoRecipe.load(beside: original).turned(by: frame.developmentTurns)
+        let initialZoom = frame.capture.digitalZoomFactor ?? 1
+        let zoom = recipe.widestZoom(initial: initialZoom)
+        let closer = recipe.zooms?.isEmpty == false ? recipe.zoom(at: 0, initial: initialZoom) / zoom : nil
+        let scene = try await LogVideoDecoder.firstFrame(of: original) {
+            try LogVideoDecoder.filmScene($0, recipe: recipe, zoom: zoom, closer: closer, stabilization: nil, at: 0, settings: settings)
+        }
+        try Task.checkCancellation()
+        var report = Report(id: UUID(), frame: frame.id, stock: frame.stock, seed: frame.seed, input: frame.input,
+                            capture: frame.capture, settings: settings, engine: Self.revision, appVersion: "", os: "")
+        let developed = try await develop(scene: scene, frame: frame, seed: frame.seed, settings: settings,
+                                          tables: frame.stock.isNeutral ? nil : FilmTables(stock: frame.stock, settings: settings),
+                                          balanceOverride: settings.autoBalance == false ? 0 : nil,
+                                          run: url.deletingLastPathComponent(), report: &report, checkpoints: false,
+                                          context: CIContext(options: [.workingColorSpace: SceneDecoder.linear, .cacheIntermediates: false]),
+                                          start: Date(), progress: { _ in })
+        try Task.checkCancellation()
+        try Self.encode(developed.scan, width: developed.width, height: developed.height, type: .jpeg, to: url,
+                        metadata: [:], identity: ExportIdentity(frame: frame.id, run: report.id))
     }
 
     /// A separate passthrough mux avoids relying on the encoder and audio reader

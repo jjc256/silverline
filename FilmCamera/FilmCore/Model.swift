@@ -118,7 +118,7 @@ enum ScanSize: Int, Codable, CaseIterable, Sendable {
     }
 }
 
-struct Settings: Codable, Sendable {
+struct Settings: Codable, Sendable, Equatable {
     var quality: Quality = .literal
     var push: Float = 0
     var time: Float = 1

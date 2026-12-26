@@ -1672,6 +1672,8 @@ private struct FrameView: View {
     @State private var inspect: CGPoint?
     @State private var zoomImage: ZoomImage?
     @State private var microscope = false
+    @State private var previewing = false
+    @State private var previewError: String?
     @State private var confirmingDelete = false
     @State private var savingPhoto = false
     @State private var choosingOriginal = false
@@ -1691,7 +1693,9 @@ private struct FrameView: View {
                     }
                     Text(frame.state.rawValue).font(.subheadline).foregroundStyle(.secondary)
                     if let error = frame.error { Text(error).foregroundStyle(.secondary) }
-                    if let runID = frame.finishedID, frame.scanArchived {
+                    if showsPreview(frame) {
+                        videoPreview(frame)
+                    } else if let runID = frame.finishedID, frame.scanArchived {
                         archivedResult(frame, run: frame.run(runID, in: library.directory))
                     } else if let runID = frame.finishedID, frame.input == .video {
                         videoResult(frame, run: frame.run(runID, in: library.directory))
@@ -1936,6 +1940,49 @@ private struct FrameView: View {
         zoomImage = ZoomImage(url: url)
     }
 
+    private func showsPreview(_ frame: Frame) -> Bool {
+        previewing && frame.input == .video && frame.originalAvailable && library.active != id && frame.state != .queued
+    }
+
+    /// The first frame on the selected stock. It develops again whenever the stock or settings change.
+    private func videoPreview(_ frame: Frame) -> some View {
+        let stock = stocks.first(where: { $0.id == stockID }) ?? frame.stock
+        // Stabilization isn't previewed, so changing it needs no new picture.
+        var shown = settings
+        shown.stabilizeVideo = nil
+        let request = VideoPreviewRequest(stockID: stock.id, settings: shown, turns: frame.turns)
+        let preview = library.videoPreviews[id]
+        let current = preview?.request == request
+        let url = preview?.url ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
+        return VStack(alignment: .leading, spacing: 10) {
+            FrameImage(url: url, maxPixels: 1450, turns: frame.turns)
+                .frame(minHeight: 180, maxHeight: 420)
+                .frame(maxWidth: .infinity)
+                .background(.black)
+                .opacity(current ? 1 : 0.5)
+                .overlay { if !current && previewError == nil { ProgressView().tint(.white) } }
+                .contentShape(Rectangle())
+                .onTapGesture { openPhoto(url) }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("First frame preview. Open to zoom.")
+            Text(previewError ?? (current ? "First frame on \(stock.name)\(settings.videoStabilizationEnabled ? ", before the stabilization crop" : "")"
+                                  : "Developing the first frame…"))
+                .font(.caption).foregroundStyle(.secondary)
+            developmentAction(frame)
+        }
+        .task(id: request) {
+            previewError = nil
+            guard library.videoPreviews[id]?.request != request else { return }
+            do {
+                // Let a slider settle before developing.
+                try await Task.sleep(for: .milliseconds(250))
+                try await library.previewVideo(id, stock: stock, request: request)
+            } catch {
+                if !Task.isCancelled { previewError = "The preview failed: \(error.localizedDescription)" }
+            }
+        }
+    }
+
     private func videoResult(_ frame: Frame, run: URL) -> some View {
         let film = run.appending(path: "film.mov")
         return VStack(alignment: .leading, spacing: 10) {
@@ -2155,6 +2202,7 @@ private struct FrameView: View {
                     .accessibilityLabel("Film stock")
                     .accessibilityValue(selected.name)
                     Button {
+                        previewing = false
                         library.enqueue([id], settings: settings, stock: selected)
                     } label: {
                         Text(frame.finishedID == nil ? "Develop frame" : "Redevelop")
@@ -2163,6 +2211,10 @@ private struct FrameView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 if frame.input == .video {
+                    Button(previewing ? "Close preview" : "Preview first frame", systemImage: previewing ? "xmark" : "eye") {
+                        previewing.toggle()
+                    }
+                    .buttonStyle(.bordered)
                     Toggle("Stabilize video", isOn: Binding(
                         get: { settings.videoStabilizationEnabled }, set: { settings.stabilizeVideo = $0 }))
                         .font(.subheadline)

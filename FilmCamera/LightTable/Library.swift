@@ -130,11 +130,20 @@ struct Frame: Codable, Identifiable, Sendable {
     }
 }
 
+/// What a video's first-frame preview was developed with.
+struct VideoPreviewRequest: Equatable, Sendable {
+    let stockID: String
+    let settings: Settings
+    let turns: Int
+}
+
 @MainActor @Observable final class Library {
     private(set) var frames: [Frame] = []
     private(set) var active: UUID?
     private(set) var progress: DevelopmentProgress?
     private(set) var paused = false
+    /// First-frame previews, kept in the temporary folder until the app quits.
+    private(set) var videoPreviews: [UUID: (request: VideoPreviewRequest, url: URL)] = [:]
     /// The queue stopped by itself, for heat or a failed save, rather than because someone paused it.
     @ObservationIgnored private var pausedAutomatically = false
     var notice: String?
@@ -308,6 +317,23 @@ struct Frame: Codable, Identifiable, Sendable {
         // Asking for a development restarts a queue that stopped by itself, but not one paused by hand.
         if pausedAutomatically { paused = false; pausedAutomatically = false }
         startNext()
+    }
+
+    /// Develops a video's first frame without queueing the clip or changing the frame's record.
+    func previewVideo(_ id: UUID, stock: Stock, request: VideoPreviewRequest) async throws {
+        guard var frame = frames.first(where: { $0.id == id }), frame.input == .video, frame.originalAvailable else { return }
+        frame.selectStock(stock)
+        let folder = files.temporaryDirectory.appending(path: "Previews", directoryHint: .isDirectory)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        // A new name each time, so views load the new picture.
+        let url = folder.appending(path: "\(UUID().uuidString).jpg")
+        try await developer.previewVideo(frame: frame, directory: directory, settings: request.settings, to: url)
+        guard !Task.isCancelled, frames.contains(where: { $0.id == id }) else {
+            try? files.removeItem(at: url)
+            throw CancellationError()
+        }
+        if let old = videoPreviews[id] { try? files.removeItem(at: old.url) }
+        videoPreviews[id] = (request, url)
     }
 
     func pauseAutomatically() {
@@ -493,6 +519,7 @@ struct Frame: Codable, Identifiable, Sendable {
         let tombstone = directory.appending(path: ".deleted-\(id.uuidString)")
         try files.moveItem(at: frame.folder(in: directory), to: tombstone)
         frames.removeAll { $0.id == id }
+        if let preview = videoPreviews.removeValue(forKey: id) { try? files.removeItem(at: preview.url) }
         // A restart can finish cleanup if the app exits after the atomic move.
         try? files.removeItem(at: tombstone)
     }

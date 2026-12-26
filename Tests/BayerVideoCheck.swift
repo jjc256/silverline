@@ -260,6 +260,31 @@ import simd
             referenceDigests = digests
             print("Scheduling mode", mode, "identical", digests.count, "frames")
         }
+        // The first-frame preview must match the first frame of an unstabilized film, also when it starts zoomed in.
+        func picture(_ url: URL) throws -> (width: Int, height: Int, pixels: Data) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let pixels = image.dataProvider?.data else { throw FilmError.message("Unreadable picture.") }
+            return (image.width, image.height, pixels as Data)
+        }
+        var steady = settings
+        steady.stabilizeVideo = false
+        var zoomedIn = recipe
+        zoomedIn.zooms = [.init(time: 0, factor: 1.5), .init(time: 0.25, factor: 1)]
+        for (name, clip) in [("plain", recipe), ("zoomed", zoomedIn), ("turned", recipe.turned(by: 1))] {
+            try clip.write(beside: movie)
+            let whole = folder.appending(path: "preview-\(name)")
+            try FileManager.default.createDirectory(at: whole, withIntermediateDirectories: true)
+            let developer = Developer(resources: resources)
+            _ = try await developer.renderVideo(frame: frame, directory: folder, run: whole, settings: steady, report: report,
+                                                sourceOverride: movie, maxFrames: 1) { _ in }
+            let preview = whole.appending(path: "preview.jpg"), began = Date()
+            try await developer.previewVideo(frame: frame, directory: folder, settings: settings, to: preview, sourceOverride: movie)
+            print("preview", name, String(format: "%.2f s", Date().timeIntervalSince(began)))
+            guard try picture(preview) == picture(whole.appending(path: "scan.jpg")) else {
+                throw FilmError.message("The \(name) preview differs from the film's first frame.")
+            }
+        }
+        try recipe.write(beside: movie)
         // The same clip with a zoom in the middle develops to a film of the same size.
         var zoomed = recipe
         zoomed.zooms = [.init(time: 0.1, factor: 1.4), .init(time: 0.25, factor: 2)]
