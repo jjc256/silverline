@@ -479,6 +479,7 @@ import simd
             throw FilmError.message("Gyroscope timestamp integration failed.")
         }
         try checkPerspective()
+        try checkSmoothing()
         let path = (0..<100).map { i in VideoPose(x: Double(i) * 0.2 + (i % 2 == 0 ? 8 : -8)) }
         let stabilized = VideoStabilization.smooth(path: path, times: (0..<100).map { Double($0) / 24 },
                                                   sections: Array(repeating: 0, count: 100), size: size,
@@ -610,6 +611,57 @@ import simd
         guard steadied.allSatisfy({ simd_distance($0, SIMD2(0.8, -0.2)) < 0.3 }) else {
             throw FilmError.message("A bad image match disturbed the camera motion.")
         }
+    }
+
+    /// Walking sway is steadied, a phone held still comes to rest, and a pan still gets where it was going.
+    private static func checkSmoothing() throws {
+        let size = CGSize(width: 384, height: 216), frames = 24 * 8
+        let recipe = VideoRecipe(width: 2112, height: 1188, sensorWidth: 4224, sensorHeight: 3024, bayerPattern: 3,
+                                 blackLevel: 0, whiteLevel: 4095, whiteBalanceRed: 1, whiteBalanceBlue: 1, whiteBalanceCCT: nil,
+                                 colorMatrix: nil, gainFactor: 1, rotation: 0, frameRate: 24)
+        let times = (0..<frames).map { Double($0) / 24 }
+        // Turning rates about the vertical, in radians a second.
+        func pan(_ t: Double) -> Double { t > 3 && t < 5 ? 0.25 * (1 - cos(.pi * (t - 3))) : 0 }
+        let sway: (Double) -> Double = { 0.09 * cos(2 * .pi * $0) }, tremble: (Double) -> Double = { 0.02 * cos(2 * .pi * 0.7 * $0) }
+        for (name, rate, limit) in [("sway", sway, 0.35), ("held still", tremble, 0.25), ("pan", pan, 1.0)] {
+            let track = VideoGyroTrack(horizontalFieldOfView: 70, samples: (-20...840).map { .init(time: Double($0) / 100, x: 0, y: rate(Double($0) / 100), z: 0) })
+            guard let lens = track.lens(recipe: recipe, zoom: 1, size: size),
+                  let result = VideoStabilization.steady(matches: Array(repeating: [], count: frames - 1), visual: Array(repeating: nil, count: frames - 1),
+                                                         motion: track, recipe: recipe, lens: lens, times: times, size: size) else {
+                throw FilmError.message("Smoothing failed.")
+            }
+            guard result.zoom < 1.22, result.views.allSatisfy({ $0.covers(size: size, zoom: result.zoom, lens: lens) }) else {
+                throw FilmError.message("Smoothing exposed an edge.")
+            }
+            var recorded = [simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)]
+            for i in 1..<frames { recorded.append(recorded[i - 1] * VideoLens.rotation(track.turn(from: times[i - 1], to: times[i], recipe: recipe) ?? .zero)) }
+            // Where the camera points, before and after steadying, in pixels moved per frame.
+            func speeds(_ path: [simd_quatd]) -> [Double] {
+                (25..<frames - 24).map { simd_length(lens.turned(.zero, by: path[$0 - 1].inverse * path[$0])) }
+            }
+            let steadied = zip(recorded, result.views).map { $0 * $1.turn }
+            let before = speeds(recorded).reduce(0, +), after = speeds(steadied).reduce(0, +)
+            print("smoothing", name, "keeps", after / before, "of the movement, crop", result.zoom)
+            guard after < limit * before + 1 else { throw FilmError.message("Smoothing left too much \(name).") }
+            if name == "pan" {
+                let turned = (steadied[0].inverse * steadied[frames - 1]).angle, wanted = (recorded[0].inverse * recorded[frames - 1]).angle
+                let quickest = speeds(steadied).max() ?? 0, original = speeds(recorded).max() ?? 0
+                guard abs(turned - wanted) < 0.02, quickest <= original * 1.02 else { throw FilmError.message("A pan went astray: \(turned) of \(wanted), \(quickest) from \(original).") }
+            }
+        }
+        // Someone walks past a phone standing on a table. Every match follows them, and the picture must not.
+        let resting = VideoGyroTrack(horizontalFieldOfView: 70, samples: (-20...840).map { .init(time: Double($0) / 100, x: 0.002, y: -0.002, z: 0.001) })
+        let passing = (1..<frames).map { frame -> [VideoMatch] in
+            (0..<35).map { cell in
+                let point = SIMD2(Double(cell % 7 - 3) * 50, Double(cell / 7 - 2) * 38)
+                return VideoMatch(source: point, previous: point + SIMD2(2 * sin(Double(frame) / 12), 0))
+            }
+        }
+        guard let lens = resting.lens(recipe: recipe, zoom: 1, size: size),
+              let result = VideoStabilization.steady(matches: passing, visual: Array(repeating: nil, count: frames - 1), motion: resting,
+                                                     recipe: recipe, lens: lens, times: times, size: size) else { throw FilmError.message("Smoothing failed.") }
+        let moved = result.views.map { simd_length($0.shift) }.max() ?? .infinity
+        guard moved < 0.05 else { throw FilmError.message("A passing subject moved a resting picture by \(moved).") }
     }
 
     private static func audioSample(at time: CMTime) throws -> CMSampleBuffer {

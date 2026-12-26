@@ -793,6 +793,16 @@ struct VideoMatch: Sendable {
     let source, previous: SIMD2<Double>
 }
 
+/// Where a steadied camera points, and how far its picture has slid beyond that.
+struct CameraPlace: Sendable {
+    var direction: simd_quatd
+    var slide: SIMD2<Double>
+
+    func moved(toward other: CameraPlace, by amount: Double) -> CameraPlace {
+        .init(direction: simd_slerp(direction, other.direction, amount), slide: slide + (other.slide - slide) * amount)
+    }
+}
+
 /// Maps one steadied frame back to the recorded one.
 struct VideoView: Sendable {
     /// Turns a steadied ray to the camera's direction halfway through the frame's readout.
@@ -1037,8 +1047,17 @@ struct VideoStabilization: Sendable {
         let readout = Self.readout(matches: matches, inliers: found.map { $0?.inliers ?? [] }, turns: gyro, lens: lens) {
             motion.turn(from: times[$0] - 0.006, to: times[$0] + 0.006, recipe: recipe, lead: lead).map { $0 / 0.012 }
         }
-        let extra = steadyShifts(found.map { $0?.shift }, motion: gyro.map { $0.map(lens.center) },
+        let seenShifts = steadyShifts(found.map { $0?.shift }, motion: gyro.map { $0.map(lens.center) },
                                  times: Array(times.dropFirst()), side: Double(max(size.width, size.height)))
+        // A phone on a table doesn't turn at all. Any shift seen then is something moving in front of
+        // it, which must not move the picture.
+        let extra = steps.map { i -> SIMD2<Double> in
+            let near = max(0, i - 12)...min(steps.count - 1, i + 12)
+            let speeds = near.compactMap { j in gyro[j].map { simd_length($0) / max(1e-6, times[j + 1] - times[j]) } }
+            guard !speeds.isEmpty else { return seenShifts[i] }
+            let speed = speeds.reduce(0, +) / Double(speeds.count)
+            return seenShifts[i] * min(1, max(0, (speed - Self.restingSpeed) / Self.restingSpeed))
+        }
 
         // The camera's direction in every frame, and how far its picture has slid beyond that.
         var directions = [simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)], slides = [SIMD2<Double>.zero], sections = [0]
@@ -1067,33 +1086,66 @@ struct VideoStabilization: Sendable {
             return exp(-0.5 * t * t)
         }
 
-        let maxZoom = 1.20
-        var views: [VideoView] = [], strengths: [Double] = []
-        for i in times.indices {
+        let maxZoom = Self.maximumZoom
+        // Readout skew doesn't depend on the smoothing, so find it once.
+        let skews = times.indices.map { i -> (sway: SIMD3<Double>, bend: SIMD3<Double>) in
+            guard readout != 0 else { return (.zero, .zero) }
+            let half = abs(readout) / 2
+            let after = motion.turn(from: times[i], to: times[i] + half, recipe: recipe, lead: lead) ?? .zero
+            let before = motion.turn(from: times[i] - half, to: times[i], recipe: recipe, lead: lead) ?? .zero
+            return ((after + before) * (readout > 0 ? 0.5 : -0.5), (after - before) * 0.5)
+        }
+        /// The weighted average of a path around a frame.
+        func average(_ path: [CameraPlace], _ i: Int, _ range: Range<Int>, _ weight: (Int) -> Double) -> CameraPlace {
             var direction = SIMD4<Double>.zero, slide = SIMD2<Double>.zero, total = 0.0
-            for j in near(i, 0.45) {
-                let w = weight(i, j, 0.16), q = directions[j].vector
-                direction += q * (simd_dot(q, directions[i].vector) < 0 ? -w : w)
-                slide += slides[j] * w
+            let reference = path[i].direction.vector
+            for j in range {
+                let w = weight(j), q = path[j].direction.vector
+                direction += q * (simd_dot(q, reference) < 0 ? -w : w)
+                slide += path[j].slide * w
                 total += w
             }
-            var view = VideoView(turn: directions[i].inverse * simd_normalize(simd_quatd(vector: direction)), shift: slides[i] - slide / total)
-            if readout != 0 {
-                let half = abs(readout) / 2
-                let after = motion.turn(from: times[i], to: times[i] + half, recipe: recipe, lead: lead) ?? .zero
-                let before = motion.turn(from: times[i] - half, to: times[i], recipe: recipe, lead: lead) ?? .zero
-                view.sway = (after + before) * (readout > 0 ? 0.5 : -0.5)
-                view.bend = (after - before) * 0.5
+            return .init(direction: simd_normalize(simd_quatd(vector: direction)), slide: slide / total)
+        }
+        /// The correction that shows frame `i` from `place`.
+        func view(_ i: Int, from place: CameraPlace) -> VideoView {
+            VideoView(turn: directions[i].inverse * place.direction, shift: slides[i] - place.slide, sway: skews[i].sway, bend: skews[i].bend)
+        }
+
+        /// The share of a correction that keeps the crop filled with picture.
+        func share(_ view: VideoView, _ zoom: Double) -> Double {
+            if view.covers(size: size, zoom: zoom, lens: lens) { return 1 }
+            var low = 0.0, high = 1.0
+            for _ in 0..<12 {
+                let middle = (low + high) / 2
+                if view.scaled(middle).covers(size: size, zoom: zoom, lens: lens) { low = middle } else { high = middle }
             }
-            var strength = 1.0
-            if !view.covers(size: size, zoom: maxZoom, lens: lens) {
-                var low = 0.0, high = 1.0
-                for _ in 0..<16 {
-                    let middle = (low + high) / 2
-                    if view.scaled(middle).covers(size: size, zoom: maxZoom, lens: lens) { low = middle } else { high = middle }
-                }
-                strength = low
+            return low
+        }
+        // Smooth the path again and again, and after each pass pull back only the frames whose crop
+        // would leave the picture. Walking sway and small drifts smooth away, so a phone held still
+        // comes to rest, while a pan still pulls the picture along. The crop is one size for the
+        // whole take, so a take that needs a large one anyway can use all of it.
+        let recorded = times.indices.map { CameraPlace(direction: directions[$0], slide: slides[$0]) }
+        let gentle = times.indices.map { i in average(recorded, i, near(i, 0.45)) { weight(i, $0, 0.16) } }
+        let needed = times.indices.map { view($0, from: gentle[$0]).requiredZoom(size: size, limit: maxZoom, lens: lens) }.max() ?? 1
+        let budget = min(maxZoom, max(Self.comfortableZoom, needed))
+        var places = gentle
+        for _ in 0..<Self.passes {
+            let smoother = times.indices.map { i in average(places, i, near(i, 0.75)) { weight(i, $0, 0.30) } }
+            places = times.indices.map { i in
+                // Stopping short of the edge leaves room to round off these points below.
+                let kept = share(view(i, from: smoother[i]), 1 + (budget - 1) * 0.8)
+                return kept == 1 ? smoother[i] : recorded[i].moved(toward: smoother[i], by: kept)
             }
+        }
+        // Round off the points where frames were pulled back.
+        places = times.indices.map { i in average(places, i, near(i, 0.45)) { weight(i, $0, 0.16) } }
+
+        var views: [VideoView] = [], strengths: [Double] = []
+        for i in times.indices {
+            let view = view(i, from: places[i])
+            let strength = share(view, budget)
             views.append(view)
             strengths.append(strength)
         }
@@ -1116,6 +1168,14 @@ struct VideoStabilization: Sendable {
         return .init(poses: [], zoom: zoom, proxySize: size, gyroFrames: gyro.compactMap { $0 }.count,
                      imageFrames: found.compactMap { $0 }.count, views: views, lens: lens, lead: lead, readout: readout)
     }
+
+    static let maximumZoom = 1.20
+    /// Radians a second. A phone in the hand turns several times faster even when held still.
+    static let restingSpeed = 0.012
+    /// A steady take isn't cropped further than this to smooth it more.
+    static let comfortableZoom = 1.12
+    /// Each pass smooths over about a third of a second, so this many reach about a second.
+    static let passes = 12
 
     /// The shift left between two frames once the camera's turn is removed. Points near the
     /// edges count more, so the background wins over a subject in the middle.
