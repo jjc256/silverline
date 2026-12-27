@@ -556,8 +556,11 @@ enum FrameSync: Equatable, Sendable {
     // MARK: Frame actions
 
     /// Frees the iPhone copy of frames whose current files are verified in Drive.
-    func removeDownloads(_ ids: [UUID]) async {
-        guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
+    /// Returns how many were freed.
+    @discardableResult
+    func removeDownloads(_ ids: [UUID]) async -> Int {
+        guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return 0 }
+        var removed = 0
         do {
             guard let snapshot = try await currentLibrary(backup) else { throw FilmError.message("Nothing is backed up to Google Drive yet.") }
             var skipped = 0
@@ -570,10 +573,12 @@ enum FrameSync: Equatable, Sendable {
                 do {
                     try library.offloadToDrive(frame: id, version: version.id)
                     states[id] = .driveOnly
+                    removed += 1
                 } catch { library.notice = error.localizedDescription; skipped += 1 }
             }
             if skipped > 0 { library.notice = "\(skipped) frames kept their downloads because their latest changes are not in Google Drive yet." }
         } catch { library.notice = error.localizedDescription }
+        return removed
     }
 
     enum Freeable: Sendable { case developments, originals }

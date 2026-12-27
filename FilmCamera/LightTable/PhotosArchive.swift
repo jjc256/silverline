@@ -194,6 +194,7 @@ struct FreeSpaceView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var summary = Summary()
     @State private var confirming: DriveSync.Freeable?
+    @State private var confirmingCaptures = false
     @State private var working = false
 
     private struct Group {
@@ -207,6 +208,8 @@ struct FreeSpaceView: View {
         var originals = Group(), waitingOriginals = Group()
         var unsavedDevelopments: [Frame] = [], unsavedOriginals: [Frame] = []
         var captures = Group(), waitingCaptures = Group()
+        /// Backed-up captures not marked Keep on iPhone, counted with their developments.
+        var removableCaptures = Group()
         var leftovers: [URL] = [], leftoverBytes: Int64 = 0
     }
 
@@ -247,11 +250,19 @@ struct FreeSpaceView: View {
                 if !summary.captures.frames.isEmpty || !summary.waitingCaptures.frames.isEmpty {
                     Section {
                         row("Backed up to Google Drive", summary.captures)
+                        Button("Remove from iPhone (\(PhotosArchive.format(summary.removableCaptures.bytes)))", role: .destructive) { confirmingCaptures = true }
+                            .disabled(busy || summary.removableCaptures.frames.isEmpty)
+                            .confirmationDialog("Remove \(summary.removableCaptures.frames.count) recordings and their developments from this iPhone?",
+                                                isPresented: $confirmingCaptures, titleVisibility: .visible) {
+                                Button("Remove", role: .destructive) { removeCaptures() }
+                            } message: {
+                                Text("Silverline checks each copy in Google Drive first. Nothing is deleted from Google Drive. Open a frame to download it again.")
+                            }
                         row("Not backed up yet", summary.waitingCaptures)
                     } header: {
                         Text("Videos, HDR brackets and multiple exposures")
                     } footer: {
-                        Text("What the camera recorded, before development. These have several files, so free their space by selecting the frames in the Light Table and choosing Remove download.")
+                        Text("What the camera recorded, before development. Removing one also removes its developed film or scan, so the button can free more than the size above. A thumbnail and the settings stay. Frames marked Keep on iPhone are left alone.")
                     }
                 }
                 if !summary.leftovers.isEmpty {
@@ -327,7 +338,10 @@ struct FreeSpaceView: View {
             guard frame.originalCanBeArchived else {
                 if frame.input != .chart {
                     let bytes = library.captureBytes(frame)
-                    if header?.originalIncluded == true { next.captures.add(frame, bytes) } else { next.waitingCaptures.add(frame, bytes) }
+                    if header?.originalIncluded == true {
+                        next.captures.add(frame, bytes)
+                        if !sync.keeps(frame.id) { next.removableCaptures.add(frame, bytes + library.developmentBytes(frame)) }
+                    } else { next.waitingCaptures.add(frame, bytes) }
                 }
                 continue
             }
@@ -341,6 +355,17 @@ struct FreeSpaceView: View {
             return total + files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         }
         summary = next
+    }
+
+    private func removeCaptures() {
+        let ids = summary.removableCaptures.frames
+        working = true
+        Task {
+            let removed = await sync.removeDownloads(ids)
+            if removed == ids.count { library.notice = "Removed \(removed) frames from this iPhone. They stay in Google Drive." }
+            working = false
+            refresh()
+        }
     }
 
     private func removeLeftovers() {
