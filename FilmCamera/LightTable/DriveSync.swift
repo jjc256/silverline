@@ -384,14 +384,20 @@ enum FrameSync: Equatable, Sendable {
                     }
                     checking = nil
                     // Frames added or changed meanwhile join the queue instead of waiting for all of it.
-                    while !uploading.isEmpty, !again { await group.next() }
-                    guard again, !refresh, account != nil, !uploadsFailing else { break }
+                    // Checked every second, because one large film can take an hour to finish.
+                    while !uploading.isEmpty, !again {
+                        if Task.isCancelled { await group.next() } else { try? await Task.sleep(for: .seconds(1)) }
+                    }
+                    // A reread of Drive waits for the next pass. Returning to the app asks for
+                    // one every few minutes, so it must not hold up new frames.
+                    guard again, account != nil, !uploadsFailing else { break }
                     again = false
                     round = library.frames.compactMap { frame in
                         guard !frame.driveOnly, !deleted.contains(frame.id), !uploading.contains(frame.id),
                               frame.state != .developing, frame.state != .queued, library.active != frame.id else { return nil }
                         let record = Self.record(frame)
                         guard tried[frame.id] != record, confirmed[frame.id.uuidString]?.record != record else { return nil }
+                        states[frame.id] = .pending
                         return (frame, record)
                     }
                 }
@@ -420,6 +426,7 @@ enum FrameSync: Equatable, Sendable {
             }
             cloud = snapshot
             lastSynced = Date()
+            if refresh { again = true }
             message = errors.last.map { "\(failures) frames could not be backed up and will retry. \($0)" }
         } catch {
             reading = nil

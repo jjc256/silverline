@@ -206,7 +206,8 @@ struct FreeSpaceView: View {
         var developments = Group(), waitingDevelopments = Group()
         var originals = Group(), waitingOriginals = Group()
         var unsavedDevelopments: [Frame] = [], unsavedOriginals: [Frame] = []
-        var unsupported = 0
+        var captures = Group(), waitingCaptures = Group()
+        var leftovers: [URL] = [], leftoverBytes: Int64 = 0
     }
 
     private var busy: Bool { working || library.photosCheckProgress != nil }
@@ -241,8 +242,25 @@ struct FreeSpaceView: View {
                 } header: {
                     Text("RAW and HEIC originals")
                 } footer: {
-                    Text("Each original is compared with its Google Drive checksum before it is removed. Download it from the frame to develop again."
-                         + (summary.unsupported > 0 ? " \(summary.unsupported) HDR brackets, multiple exposures and videos have several files. Use Remove download on those frames instead." : ""))
+                    Text("Each original is compared with its Google Drive checksum before it is removed. Download it from the frame to develop again.")
+                }
+                if !summary.captures.frames.isEmpty || !summary.waitingCaptures.frames.isEmpty {
+                    Section {
+                        row("Backed up to Google Drive", summary.captures)
+                        row("Not backed up yet", summary.waitingCaptures)
+                    } header: {
+                        Text("Videos, HDR brackets and multiple exposures")
+                    } footer: {
+                        Text("What the camera recorded, before development. These have several files, so free their space by selecting the frames in the Light Table and choosing Remove download.")
+                    }
+                }
+                if !summary.leftovers.isEmpty {
+                    Section {
+                        Button("Remove leftover files (\(PhotosArchive.format(summary.leftoverBytes)))", role: .destructive) { removeLeftovers() }
+                            .disabled(busy)
+                    } footer: {
+                        Text("Backup files prepared for the Files app that were never cleaned up, because Silverline closed first. They are copies. Your frames stay where they are.")
+                    }
                 }
                 Section {
                     Button("Save \(summary.unsavedDevelopments.count) developments to Photos") {
@@ -307,13 +325,26 @@ struct FreeSpaceView: View {
             }
             guard frame.originalAvailable else { continue }
             guard frame.originalCanBeArchived else {
-                if frame.input != .chart { next.unsupported += 1 }
+                if frame.input != .chart {
+                    let bytes = library.captureBytes(frame)
+                    if header?.originalIncluded == true { next.captures.add(frame, bytes) } else { next.waitingCaptures.add(frame, bytes) }
+                }
                 continue
             }
             let bytes = library.originalBytes(frame)
             if header?.originalIncluded == true { next.originals.add(frame, bytes) } else { next.waitingOriginals.add(frame, bytes) }
             if !frame.originalSavedToPhotos { next.unsavedOriginals.append(frame) }
         }
+        next.leftovers = DriveBackupView.leftovers()
+        next.leftoverBytes = next.leftovers.reduce(0) { total, folder in
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return total + files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        }
         summary = next
+    }
+
+    private func removeLeftovers() {
+        for folder in summary.leftovers { try? FileManager.default.removeItem(at: folder) }
+        refresh()
     }
 }

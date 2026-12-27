@@ -191,6 +191,13 @@ struct DriveBackupView: View {
         UIApplication.shared.isIdleTimerDisabled = library.active != nil
     }
 
+    /// Folders of prepared backup files left by an app that closed before removing them.
+    /// Only for use while this screen is closed, when none of them is in use.
+    static func leftovers() -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { $0.lastPathComponent.hasPrefix("SilverlineBackup-") }
+    }
+
     private func scratchFolder() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appending(path: "SilverlineBackup-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)

@@ -464,6 +464,18 @@ struct VideoPreviewRequest: Equatable, Sendable {
         return Int64((try? frame.original(in: directory).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
+    /// Everything a frame was captured as, for videos, brackets and multiple exposures that
+    /// have more than one file. Developments are in folders of their own and not counted.
+    func captureBytes(_ frame: Frame) -> Int64 {
+        guard frame.originalAvailable else { return 0 }
+        let folder = frame.original(in: directory).deletingLastPathComponent()
+        let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
+        return items.reduce(0) { total, url in
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            return total + (values?.isRegularFile == true ? Int64(values?.fileSize ?? 0) : 0)
+        }
+    }
+
     /// Replaces a development with a thumbnail and its recipe once the caller has verified
     /// the copy in Google Drive. Downloading or redeveloping brings back the full files.
     func archiveDevelopment(frame id: UUID) throws {
