@@ -324,6 +324,43 @@ actor FakeDrive: DriveStore {
         precondition((collected.blobs[oldScanSHA] == nil) == !stillUsed && collected.versions.allSatisfy(\.complete),
                      "The old scan was collected wrongly (still used by another frame: \(stillUsed)).")
 
+        // Two devices share a Drive. A frame developed again on the Mac reaches an iPhone that
+        // still has the older one, downloading only what changed, and never the other way round.
+        let shared = FakeDrive(), sharedFrame = prepared[0].header.frameID
+        let phoneSide = root.appending(path: "shared-phone"), macSide = root.appending(path: "shared-mac")
+        try manager.copyItem(at: source, to: phoneSide)
+        try manager.copyItem(at: redeveloped, to: macSide)
+        let phoneBackup = DriveFrameBackup(store: shared, cache: nil, device: "phone"), macBackup = DriveFrameBackup(store: shared, cache: nil, device: "mac")
+        guard let empty = try await phoneBackup.library(create: true) else { throw FilmError.message("No library.") }
+        let fromPhone = try await phoneBackup.backup(prepared[0], in: empty)
+        guard let agreed = fromPhone.version else { throw FilmError.message("No version was written.") }
+        precondition(fromPhone.library.newer(changedRecord, than: "an older version", device: "phone") == nil, "A device took its own version as another's.")
+        try await Task.sleep(for: .milliseconds(20))
+        let fromMac = try await macBackup.backup(newer, in: fromPhone.library)
+        precondition(fromMac.library.newer(changedRecord, than: agreed.id, device: "phone")?.id == fromMac.version?.id, "The Mac's version was not seen as newer.")
+        _ = try await macBackup.prune(fromMac.library)
+        guard let seen = try await phoneBackup.library(create: false),
+              let incoming = seen.newer(changedRecord, than: agreed.id, device: "phone") else { throw FilmError.message("The iPhone did not see the Mac's version.") }
+        precondition(seen.newer(changedRecord, than: incoming.id, device: "phone") == nil && seen.newer(changedRecord, than: agreed.id, device: "mac") == nil)
+        let pocket = Library(directory: phoneSide)
+        let filesHere = Dictionary(prepared[0].header.entries.filter { $0.path != "frame.json" }.map {
+            ($0.sha256, phoneSide.appending(path: sharedFrame.uuidString).appending(path: $0.path)) }, uniquingKeysWith: { first, _ in first })
+        let readsBefore = await shared.downloadCount(), incomingStage = phoneSide.appending(path: ".download-newer")
+        let incomingRecord = try await phoneBackup.restore(incoming, in: seen, to: incomingStage, local: filesHere)
+        let readsAfter = await shared.downloadCount()
+        precondition(readsAfter == readsBefore + 2, "Took \(readsAfter - readsBefore) downloads instead of the record and the new scan.")
+        try pocket.adoptNewer(incomingRecord, staged: incomingStage)
+        let pocketFrame = pocket.frames.first { $0.id == sharedFrame }!
+        let pocketPrint = try FrameBackup.prepare(frame: pocketFrame, library: phoneSide).header.fingerprint
+        precondition(pocketPrint == newer.header.fingerprint, "The iPhone's copy differs from the Mac's.")
+        // A Drive-only frame takes the newer record and picture without downloading the rest.
+        let shelf = root.appending(path: "shared-shelf")
+        try manager.createDirectory(at: shelf, withIntermediateDirectories: true)
+        let shelfLibrary = Library(directory: shelf)
+        try shelfLibrary.addDrivePlaceholder(changedRecord, version: agreed.id, thumbnail: nil)
+        try shelfLibrary.updatePlaceholder(incomingRecord, version: incoming.id, thumbnail: Data([1]))
+        precondition(Library(directory: shelf).frames.first?.driveVersion == incoming.id, "A Drive-only frame kept its old version.")
+
         // Deleting a frame everywhere removes its versions and files no other frame uses.
         if frames.count > 1 {
             let doomed = prepared[1].header.frameID
@@ -379,6 +416,6 @@ actor FakeDrive: DriveStore {
         precondition(committed?.versions.isEmpty == true, "Committed a version after a failed upload.")
 
         print("Peak parallel uploads: \(peak)")
-        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, digest cache, remove from iPhone and download, Drive-only placeholders, guarded cleanup, delete everywhere, missing-object detection, and corrupt-upload rejection.")
+        print("Passed: Drive backup of \(frames.count) frame(s), no Microscope buffers, parallel uploads, incremental skip, fresh listing, version cache, byte-exact restore, digest cache, remove from iPhone and download, Drive-only placeholders, guarded cleanup, two devices, delete everywhere, missing-object detection, and corrupt-upload rejection.")
     }
 }

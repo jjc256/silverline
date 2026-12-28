@@ -53,12 +53,17 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
             .onOpenURL { GIDSignIn.sharedInstance.handle($0) }
             .environment(sync)
             .task { await sync.restoreSignIn() }
+            #if targetEnvironment(macCatalyst)
+            .task { await sync.followDrive() }
+            .modifier(StaysAwake(working: library.active != nil || sync.running))
+            #endif
             .onChange(of: DriveSync.signature(library.frames)) { _, _ in sync.kick() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { sync.becameActive() }
                 if phase == .background { sync.enteredBackground() }
             }
         }
+        .defaultSize(width: 1280, height: 860)
         .backgroundTask(.urlSession(DriveTransfers.sessionIdentifier)) { await sync.uploadsFinished() }
     }
     private static var libraryDirectory: URL {
@@ -196,6 +201,33 @@ private let amber = Color(red: 0.98, green: 0.72, blue: 0.35)
 
 }
 
+#if targetEnvironment(macCatalyst)
+/// Keeps the Mac from sleeping or slowing Silverline down while it develops or syncs behind
+/// other windows. The display may still turn off.
+private struct StaysAwake: ViewModifier {
+    let working: Bool
+    @State private var activity: (any NSObjectProtocol)?
+    func body(content: Content) -> some View {
+        content.onChange(of: working, initial: true) { _, working in
+            if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            activity = working ? ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Developing and syncing frames") : nil
+        }
+    }
+}
+#endif
+
+/// Saves copies of files to a folder the person picks.
+@MainActor enum CopyPanel {
+    static func save(_ urls: [URL], library: Library) {
+        let files = urls.filter { FileManager.default.isReadableFile(atPath: $0.path) }
+        guard !files.isEmpty else { library.notice = "These frames have no developed files on this \(Device.name) yet."; return }
+        guard var controller = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return }
+        while let presented = controller.presentedViewController { controller = presented }
+        controller.present(UIDocumentPickerViewController(forExporting: files, asCopy: true), animated: true)
+    }
+}
+
 private struct Workbench: View {
     let library: Library
     let camera: Camera
@@ -209,7 +241,8 @@ private struct Workbench: View {
     @State private var shutterPower = 7.0
     @State private var focus: Float = 0.65
     @State private var whiteBalance: Float = 3200
-    @State private var table = false
+    /// A Mac has no sensor to capture with, so it is only a Light Table.
+    @State private var table = Device.isMac
 
     var body: some View {
         NavigationStack {
@@ -219,13 +252,13 @@ private struct Workbench: View {
                 } else {
                     cameraView
                 }
-                HStack {
+                if !Device.isMac { HStack {
                     tab("Camera", icon: "camera.aperture", selected: !table) { table = false }
                     tab("Light table", icon: "square.grid.2x2", selected: table) { table = true }
                         .disabled(camera.recording || camera.busy || recordingTransition)
                 }
                 .padding(.vertical, 10)
-                .background(panel)
+                .background(panel) }
             }
             .foregroundStyle(paper)
             .background(ink.ignoresSafeArea())
@@ -1150,6 +1183,12 @@ private struct LightTable: View {
     @State private var confirmingOffload = false
     @Environment(DriveSync.self) private var sync
 
+    private func toggleSelecting() {
+        selecting.toggle()
+        selection.removeAll()
+        batchStockID = nil
+    }
+
     private func isDriveOnly(_ id: UUID) -> Bool { library.frames.first { $0.id == id }?.driveOnly == true }
 
     private var pair: [Frame] {
@@ -1161,6 +1200,9 @@ private struct LightTable: View {
             HStack {
                 Text("Light table").font(.largeTitle.weight(.semibold))
                 Spacer()
+                if Device.isMac && !library.frames.isEmpty {
+                    Button(selecting ? "Done" : "Select") { toggleSelecting() }.buttonStyle(.bordered)
+                }
                 Menu {
                     Button("Add test frame", action: addChart)
                     Button("Import DNG from Files", systemImage: "folder", action: importDNG)
@@ -1173,11 +1215,8 @@ private struct LightTable: View {
                         Task { _ = await PhotosExport.checkPreviousSaves(library: library) }
                     }
                     .disabled(library.photosCheckProgress != nil)
-                    Button(selecting ? "Done selecting" : "Select frames") {
-                        selecting.toggle()
-                        selection.removeAll()
-                        batchStockID = nil
-                    }
+                    Button(selecting ? "Done selecting" : "Select frames") { toggleSelecting() }
+                    if selecting { Button("Select all") { selection = Set(library.frames.map(\.id)) } }
                     Button(library.paused ? "Resume queue" : "Pause queue") { library.toggleQueue() }
                     if library.active != nil { Button("Cancel current development") { library.cancelActive() } }
                 } label: {
@@ -1211,13 +1250,13 @@ private struct LightTable: View {
                 ContentUnavailableView {
                     Label("No frames yet", systemImage: "film")
                 } description: {
-                    Text("Take a photo or develop a synthetic exposure target.")
+                    Text(Device.isMac ? "Sign in to Google Drive from the menu to bring in the frames from your iPhone, or import a DNG." : "Take a photo or develop a synthetic exposure target.")
                 } actions: {
                     Button("Add test frame", action: addChart).buttonStyle(.bordered)
                 }
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Device.isMac ? 210 : 140), spacing: 12, alignment: Device.isMac ? .top : .center)], spacing: 12) {
                         ForEach(library.frames) { frame in
                             if selecting {
                                 Button {
@@ -1244,7 +1283,7 @@ private struct LightTable: View {
                                             .disabled(library.active == frame.id)
                                         }
                                         if !frame.driveOnly && sync.signedIn {
-                                            Button(sync.keeps(frame.id) ? "Allow storage optimization" : "Keep on iPhone",
+                                            Button(sync.keeps(frame.id) ? "Allow storage optimization" : "Keep on \(Device.name)",
                                                    systemImage: sync.keeps(frame.id) ? "pin.slash" : "pin") {
                                                 sync.setKeep(frame.id, !sync.keeps(frame.id))
                                             }
@@ -1265,46 +1304,60 @@ private struct LightTable: View {
                 }
             }
             if selecting {
-                Picker("Batch film stock", selection: $batchStockID) {
-                    Text("Keep frame stocks").tag(nil as String?)
-                    ForEach(stocks) { stock in
-                        Text(stock.label).tag(Optional(stock.id))
+                let layout = Device.isMac ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+                layout {
+                    Picker("Batch film stock", selection: $batchStockID) {
+                        Text("Keep frame stocks").tag(nil as String?)
+                        ForEach(stocks) { stock in
+                            Text(stock.label).tag(Optional(stock.id))
+                        }
                     }
-                }
-                Button("Develop selected (\(selection.count))") {
-                    let stock = stocks.first { $0.id == batchStockID }
-                    library.enqueue(Array(selection), stock: stock)
-                    selection.removeAll()
-                    batchStockID = nil
-                    selecting = false
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selection.isEmpty)
-                if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video && $0.originalAvailable }) {
-                    Button("Multiple exposure", systemImage: "square.on.square") {
-                        secondEV = 0
-                        showCombine = true
+                    Button("Develop selected (\(selection.count))") {
+                        let stock = stocks.first { $0.id == batchStockID }
+                        let ids = library.frames.map(\.id).filter(selection.contains)
+                        Task { await sync.develop(ids, stock: stock) }
+                        selection.removeAll()
+                        batchStockID = nil
+                        selecting = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selection.isEmpty)
+                    if pair.count == 2 && pair.allSatisfy({ $0.input != .multiple && $0.input != .chart && $0.input != .hdr && $0.input != .video && $0.originalAvailable }) {
+                        Button("Multiple exposure", systemImage: "square.on.square") {
+                            secondEV = 0
+                            showCombine = true
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    HStack {
+                        Button("Rotate left", systemImage: "rotate.left") { let ids = Array(selection); Task { await sync.rotate(ids, by: -1) } }
+                        Button("Rotate right", systemImage: "rotate.right") { let ids = Array(selection); Task { await sync.rotate(ids, by: 1) } }
                     }
                     .buttonStyle(.bordered)
-                }
-                HStack {
-                    Button("Rotate left", systemImage: "rotate.left") { let ids = Array(selection); Task { await sync.rotate(ids, by: -1) } }
-                    Button("Rotate right", systemImage: "rotate.right") { let ids = Array(selection); Task { await sync.rotate(ids, by: 1) } }
-                }
-                .buttonStyle(.bordered)
-                .disabled(!library.frames.contains { selection.contains($0.id) && library.canRotate($0) })
-                if sync.signedIn {
-                    Button("Remove downloads", systemImage: "icloud.and.arrow.up") {
-                        offloading = Array(selection)
-                        confirmingOffload = true
+                    .disabled(!library.frames.contains { selection.contains($0.id) && library.canRotate($0) })
+                    if Device.isMac {
+                        Button("Save copies…", systemImage: "square.and.arrow.down.on.square") {
+                            CopyPanel.save(library.frames.filter { selection.contains($0.id) && !$0.driveOnly && !$0.scanArchived }.compactMap { frame in
+                                frame.finishedID.map {
+                                    PhotosExport.named(frame.input == .video ? "film.mov" : "scan.heic", in: frame.run($0, in: library.directory), frame: frame)
+                                }
+                            }, library: library)
+                        }
+                        .disabled(selection.isEmpty)
                     }
-                    .disabled(!selection.contains { sync.state($0) == .synced })
+                    if sync.signedIn {
+                        Button("Remove downloads", systemImage: "icloud.and.arrow.up") {
+                            offloading = Array(selection)
+                            confirmingOffload = true
+                        }
+                        .disabled(!selection.contains { sync.state($0) == .synced })
+                    }
+                    Button("Delete selected", systemImage: "trash", role: .destructive) {
+                        deletion = Array(selection)
+                        confirmingDeletion = true
+                    }
+                    .disabled(selection.isEmpty || library.active.map(selection.contains) == true)
                 }
-                Button("Delete selected", systemImage: "trash", role: .destructive) {
-                    deletion = Array(selection)
-                    confirmingDeletion = true
-                }
-                .disabled(selection.isEmpty || library.active.map(selection.contains) == true)
             }
         }
         .padding(18)
@@ -1390,7 +1443,7 @@ private struct LightTable: View {
             }
         } message: {
             if sync.signedIn && deletion.contains(where: { sync.inDrive($0) }) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive.\(Device.isMac ? " An iPhone that still has it downloaded keeps it and backs it up again." : "") Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else if deletion.contains(where: isDriveOnly) {
                 Text("Sign in to Google Drive to delete frames that are stored there.")
             } else {
@@ -1407,7 +1460,7 @@ private struct LightTable: View {
                 Task { await sync.removeDownloads(ids) }
             }
         } message: {
-            Text("Only a thumbnail and the frame's settings stay on the iPhone. Frames stay in the Light Table and in Google Drive; open one to download it again. Frames with changes not yet in Google Drive keep their download.")
+            Text("Only a thumbnail and the frame's settings stay on the \(Device.name). Frames stay in the Light Table and in Google Drive; open one to download it again. Frames with changes not yet in Google Drive keep their download.")
         }
     }
 
@@ -1418,7 +1471,7 @@ private struct LightTable: View {
             } ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
         return VStack(alignment: .leading, spacing: 5) {
             FrameImage(url: preview, maxPixels: 450, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film", turns: frame.turns)
-                .frame(height: 108)
+                .frame(height: Device.isMac ? 150 : 108)
                 .frame(maxWidth: .infinity)
                 .background(.black)
                 .clipped()
@@ -1432,7 +1485,7 @@ private struct LightTable: View {
                     .foregroundStyle(amber)
             }
             if !frame.originalAvailable && !frame.driveOnly {
-                Label(frame.originalMissing == true ? "Original unavailable" : "Original removed from iPhone", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
+                Label(frame.originalMissing == true ? "Original unavailable" : "Original removed from \(Device.name)", systemImage: frame.originalMissing == true ? "exclamationmark.circle" : "icloud")
             }
             if frame.input == .hdr {
                 Text("HDR · 3 exposures")
@@ -1678,15 +1731,20 @@ private struct FrameView: View {
     @State private var confirmingDelete = false
     @State private var savingPhoto = false
     @State private var choosingOriginal = false
+    @State private var showingAdjustments = Device.isMac
+    @State private var showingDevelopment = Device.isMac
     @State private var chosenOriginal: PhotosPickerItem?
     @Environment(DriveSync.self) private var sync
 
     var body: some View {
         ScrollView {
             if let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly {
-                driveOnlyResult(frame).padding(18)
+                driveOnlyResult(frame).padding(Device.isMac ? 28 : 18)
             } else if let frame = library.frames.first(where: { $0.id == id }) {
-                VStack(alignment: .leading, spacing: 16) {
+                // Side by side on the Mac: the picture and its development, then the settings.
+                let layout = Device.isMac ? AnyLayout(HStackLayout(alignment: .top, spacing: 28)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+                layout {
+                    VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         Text(frame.finishedID == nil ? "Frame" : (stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
                         Spacer()
@@ -1705,7 +1763,7 @@ private struct FrameView: View {
                     } else {
                         FrameImage(url: frame.folder(in: library.directory).appending(path: "preview.jpg"),
                                    maxPixels: 960, fallback: frame.input == .chart ? "chart.bar.xaxis" : "film", turns: frame.turns)
-                            .frame(minHeight: 180, maxHeight: 420)
+                            .frame(minHeight: 180, maxHeight: pictureHeight)
                             .frame(maxWidth: .infinity)
                             .background(.black)
                             .onTapGesture { openPhoto(frame.folder(in: library.directory).appending(path: "preview.jpg")) }
@@ -1713,6 +1771,9 @@ private struct FrameView: View {
                             .accessibilityLabel("View captured photo")
                         developmentAction(frame)
                     }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 16) {
                     resolutionDetails(frame)
                     if library.active != id && frame.state != .queued && frame.originalAvailable {
                         controls(frame)
@@ -1743,13 +1804,15 @@ private struct FrameView: View {
                     }
                     if frame.originalCanBeArchived { originalStorage(frame) }
                     if sync.signedIn && sync.optimize {
-                        Toggle("Keep on iPhone", isOn: Binding(get: { sync.keeps(id) }, set: { sync.setKeep(id, $0) }))
-                        Text("Optimize iPhone Storage never removes this frame's download.").font(.caption).foregroundStyle(.secondary)
+                        Toggle("Keep on \(Device.name)", isOn: Binding(get: { sync.keeps(id) }, set: { sync.setKeep(id, $0) }))
+                        Text("Optimize \(Device.name) Storage never removes this frame's download.").font(.caption).foregroundStyle(.secondary)
                     }
                     Button("Delete frame", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                         .disabled(library.active == id || savingPhoto)
+                    }
+                    .frame(maxWidth: Device.isMac ? 320 : .infinity, alignment: .leading)
                 }
-                .padding(18)
+                .padding(Device.isMac ? 28 : 18)
                 .onAppear {
                     sync.opened(id)
                     settings = frame.settings.editable
@@ -1805,7 +1868,7 @@ private struct FrameView: View {
             }
         } message: {
             if sync.signedIn && sync.inDrive(id) {
-                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive. Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
+                Text("Delete everywhere permanently removes the frame from Silverline and its backups from Google Drive.\(Device.isMac ? " An iPhone that still has it downloaded keeps it and backs it up again." : "") Remove download frees its space but keeps it backed up and in the Light Table. Copies saved to Photos stay in Photos.")
             } else {
                 Text("This permanently removes the original capture and its developments from Silverline. Copies saved to Photos stay in Photos.")
             }
@@ -1821,6 +1884,8 @@ private struct FrameView: View {
             }
         }
     }
+
+    private var pictureHeight: CGFloat { Device.isMac ? 620 : 420 }
 
     @ViewBuilder private func originalStorage(_ frame: Frame) -> some View {
         if frame.originalMissing == true {
@@ -1859,7 +1924,7 @@ private struct FrameView: View {
             Text((stocks.first(where: { $0.id == frame.displayedStock.id }) ?? frame.displayedStock).name).font(.title.weight(.semibold))
             FrameImage(url: frame.folder(in: library.directory).appending(path: Library.thumbnailName), maxPixels: 900,
                        fallback: frame.input == .video ? "video" : "film", turns: frame.turns)
-                .frame(minHeight: 180, maxHeight: 420)
+                .frame(minHeight: 180, maxHeight: pictureHeight)
                 .frame(maxWidth: .infinity)
                 .background(.black)
             if sync.state(id) == .downloading {
@@ -1883,7 +1948,7 @@ private struct FrameView: View {
         VStack(alignment: .leading, spacing: 10) {
             FrameImage(url: run.appending(path: Library.thumbnailName), maxPixels: 900,
                        fallback: frame.input == .video ? "video" : "film", turns: frame.turns)
-                .frame(minHeight: 180, maxHeight: 420)
+                .frame(minHeight: 180, maxHeight: pictureHeight)
                 .frame(maxWidth: .infinity)
                 .background(.black)
             if sync.state(id) == .downloading {
@@ -1895,7 +1960,7 @@ private struct FrameView: View {
                 Button("Download", systemImage: "icloud.and.arrow.down") { Task { await sync.download(id) } }
                     .buttonStyle(.bordered)
             } else {
-                Label("Only a thumbnail is on this iPhone. Redevelop to make the full \(frame.input == .video ? "film" : "scan") again.", systemImage: "photo")
+                Label("Only a thumbnail is on this \(Device.name). Redevelop to make the full \(frame.input == .video ? "film" : "scan") again.", systemImage: "photo")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -1957,7 +2022,7 @@ private struct FrameView: View {
         let url = preview?.url ?? frame.folder(in: library.directory).appending(path: "preview.jpg")
         return VStack(alignment: .leading, spacing: 10) {
             FrameImage(url: url, maxPixels: 1450, turns: frame.turns)
-                .frame(minHeight: 180, maxHeight: 420)
+                .frame(minHeight: 180, maxHeight: pictureHeight)
                 .frame(maxWidth: .infinity)
                 .background(.black)
                 .opacity(current ? 1 : 0.5)
@@ -1990,7 +2055,7 @@ private struct FrameView: View {
             // Rotating edits the film in place, so load it again.
             FilmPlayer(url: film)
                 .id(frame.turns)
-                .frame(height: 300)
+                .frame(height: Device.isMac ? 520 : 300)
                 .background(.black)
             developmentAction(frame)
             Button(frame.savedToPhotos ? "Already saved to Photos" : "Save film to Photos",
@@ -2000,6 +2065,7 @@ private struct FrameView: View {
             .buttonStyle(.bordered)
             .disabled(savingPhoto || frame.savedToPhotos)
             Menu("Export", systemImage: "square.and.arrow.up") {
+                if Device.isMac { Button("Save a copy…") { CopyPanel.save([PhotosExport.named("film.mov", in: run, frame: frame)], library: library) } }
                 ShareLink("Developed film (HEVC)", item: PhotosExport.named("film.mov", in: run, frame: frame))
                 ShareLink("First frame scan", item: PhotosExport.named("scan.heic", in: run, frame: frame))
                 if !frame.displayedStock.isNeutral {
@@ -2060,8 +2126,8 @@ private struct FrameView: View {
                 .font(.caption)
             } else {
                 let name = currentView == "Negative" ? "negative.jpg" : currentView == "Linear" ? "linear.jpg" : "scan.heic"
-                FrameImage(url: run.appending(path: name), maxPixels: 1450, turns: frame.turns)
-                    .frame(maxHeight: 420)
+                FrameImage(url: run.appending(path: name), maxPixels: Device.isMac ? 2400 : 1450, turns: frame.turns)
+                    .frame(maxWidth: Device.isMac ? .infinity : nil, maxHeight: pictureHeight)
                     .overlay(alignment: .bottomTrailing) {
                         Button {
                             openPhoto(run.appending(path: name))
@@ -2104,6 +2170,12 @@ private struct FrameView: View {
                 }
                 Spacer()
                 Menu("Export", systemImage: "square.and.arrow.up") {
+                    if Device.isMac {
+                        Button("Save a copy…") { CopyPanel.save([PhotosExport.named("scan.heic", in: run, frame: frame)], library: library) }
+                        if files.isReadableFile(atPath: run.appending(path: "scan.tiff").path) {
+                            Button("Save a TIFF copy…") { CopyPanel.save([PhotosExport.named("scan.tiff", in: run, frame: frame)], library: library) }
+                        }
+                    }
                     ShareLink("HEIC scan", item: PhotosExport.named("scan.heic", in: run, frame: frame))
                     if files.isReadableFile(atPath: run.appending(path: "scan.jpg").path) {
                         ShareLink("JPEG scan", item: PhotosExport.named("scan.jpg", in: run, frame: frame))
@@ -2130,41 +2202,47 @@ private struct FrameView: View {
     private func controls(_ frame: Frame) -> some View {
         let neutral = (stocks.first(where: { $0.id == stockID }) ?? frame.stock).isNeutral
         return VStack(alignment: .leading, spacing: 10) {
-            DisclosureGroup("Adjustments") {
-                Toggle("Auto exposure", isOn: Binding(
-                    get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
-                setting("Exposure", value: Binding(get: { settings.brightnessEV ?? 0 },
-                        set: { settings.brightnessEV = $0 }), range: -2...2, stride: 0.25, unit: "EV")
-                setting("Contrast", value: Binding(get: { settings.scanContrast ?? 0 },
-                        set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
-                setting("Black point", value: Binding(get: { settings.blackPoint ?? 0 },
-                        set: { settings.blackPoint = $0 }), range: -1...1, stride: 0.05, unit: "")
-                Text("Left fades blacks, right deepens them.")
-                    .font(.caption2).foregroundStyle(.secondary)
-                if frame.input != .heic && frame.input != .chart {
-                    setting("Saturation", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
-                            set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
+            DisclosureGroup("Adjustments", isExpanded: $showingAdjustments) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Auto exposure", isOn: Binding(
+                        get: { settings.autoBalance ?? true }, set: { settings.autoBalance = $0 }))
+                    setting("Exposure", value: Binding(get: { settings.brightnessEV ?? 0 },
+                            set: { settings.brightnessEV = $0 }), range: -2...2, stride: 0.25, unit: "EV")
+                    setting("Contrast", value: Binding(get: { settings.scanContrast ?? 0 },
+                            set: { settings.scanContrast = $0 }), range: -0.35...0.35, stride: 0.05, unit: "")
+                    setting("Black point", value: Binding(get: { settings.blackPoint ?? 0 },
+                            set: { settings.blackPoint = $0 }), range: -1...1, stride: 0.05, unit: "")
+                    Text("Left fades blacks, right deepens them.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if frame.input != .heic && frame.input != .chart {
+                        setting("Saturation", value: Binding(get: { settings.rawColor ?? SceneDecoder.defaultRawColor },
+                                set: { settings.rawColor = $0 }), range: 0...1, stride: 0.05, unit: "")
+                    }
+                    if [.bayer, .proRAW, .imported, .hdr, .multiple, .video].contains(frame.input) {
+                        noiseReductionControl
+                    }
                 }
-                if [.bayer, .proRAW, .imported, .hdr, .multiple, .video].contains(frame.input) {
-                    noiseReductionControl
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            DisclosureGroup("Development") {
-                if !neutral {
-                    Picker("Quality", selection: $settings.quality) {
-                        ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
+            DisclosureGroup("Development", isExpanded: $showingDevelopment) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !neutral {
+                        Picker("Quality", selection: $settings.quality) {
+                            ForEach(Quality.allCases, id: \.self) { Text($0.rawValue) }
+                        }
+                    }
+                    if frame.input != .video {
+                        Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
+                                                               set: { settings.scanSize = $0 })) {
+                            ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
+                        }
+                    }
+                    if !neutral {
+                        setting("Development time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
+                        Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
                     }
                 }
-                if frame.input != .video {
-                    Picker("Scan size", selection: Binding(get: { settings.scanSize ?? ScanSize.defaultSize(for: frame.input) },
-                                                           set: { settings.scanSize = $0 })) {
-                        ForEach(ScanSize.allCases.filter { $0.supported && ($0 != .full || frame.input == .proRAW || frame.input == .imported) }, id: \.self) { Text($0.name).tag($0) }
-                    }
-                }
-                if !neutral {
-                    setting("Development time", value: $settings.time, range: 0.5...2, stride: 0.1, unit: "×")
-                    Toggle("Continue at serious thermal state", isOn: $settings.overrideThermal)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -2176,7 +2254,7 @@ private struct FrameView: View {
             }
             Button("Cancel development") { library.cancelActive() }.buttonStyle(.bordered)
         } else if !frame.originalAvailable {
-            Text(frame.originalMissing == true ? "The saved scan was recovered from Photos. The original RAW is unavailable." : "The original isn't on this iPhone. Download it to develop this frame again.")
+            Text(frame.originalMissing == true ? "The saved scan was recovered from Photos. The original RAW is unavailable." : "The original isn't on this \(Device.name). Download it to develop this frame again.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         } else if frame.state != .queued {
@@ -2338,7 +2416,7 @@ enum PhotosExport {
         }
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
-            summary.error = "Allow Photos access in iPhone Settings to check previous saves."
+            summary.error = "Allow Photos access in \(Device.isMac ? "System" : "iPhone") Settings to check previous saves."
             library.notice = summary.error
             return summary
         }
@@ -2457,7 +2535,7 @@ enum PhotosExport {
         }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            throw FilmError.message("Allow Silverline to add photos in iPhone Settings.")
+            throw FilmError.message("Allow Silverline to add photos in \(Device.isMac ? "System" : "iPhone") Settings.")
         }
         // PhotoKit invokes this block on its own queue.
         try await PHPhotoLibrary.shared().performChanges { @Sendable in

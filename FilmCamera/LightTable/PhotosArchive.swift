@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
         let pending = frames.filter { $0.originalCanBeArchived && $0.originalAvailable && !$0.originalSavedToPhotos }
         guard !pending.isEmpty else { return }
         guard await access(.addOnly) else {
-            library.notice = "Allow Silverline to add photos in iPhone Settings."
+            library.notice = "Allow Silverline to add photos in \(Device.isMac ? "System" : "iPhone") Settings."
             return
         }
         var saved = 0, failed: [String] = []
@@ -64,7 +64,7 @@ import UniformTypeIdentifiers
     /// Returns false if that asset is no longer in Photos.
     static func restoreOriginal(_ frame: Frame, library: Library) async throws -> Bool {
         guard await access(.readWrite) else {
-            throw FilmError.message("Allow Silverline to read your Photos library in iPhone Settings to restore originals.")
+            throw FilmError.message("Allow Silverline to read your Photos library in \(Device.isMac ? "System" : "iPhone") Settings to restore originals.")
         }
         guard let id = frame.originalAssetID, let resource = resource(assetID: id, for: frame.input) else { return false }
         library.photosCheckProgress = "Restoring original from Photos…"
@@ -79,7 +79,7 @@ import UniformTypeIdentifiers
     /// a copy downloaded again from a cloud backup.
     static func restoreOriginal(_ frame: Frame, fromAsset id: String, library: Library) async throws {
         guard await access(.readWrite) else {
-            throw FilmError.message("Allow Silverline to read your Photos library in iPhone Settings to restore originals.")
+            throw FilmError.message("Allow Silverline to read your Photos library in \(Device.isMac ? "System" : "iPhone") Settings to restore originals.")
         }
         guard let resource = resource(assetID: id, for: frame.input) else {
             throw FilmError.message(frame.input == .heic ? "That photo has no HEIC original." : "That photo has no RAW original.")
@@ -96,7 +96,7 @@ import UniformTypeIdentifiers
     static func importAssets(_ ids: [String], library: Library, stock: Stock) async {
         guard !ids.isEmpty else { return }
         guard await access(.readWrite) else {
-            library.notice = "Allow Silverline to read your Photos library in iPhone Settings to import RAW photos."
+            library.notice = "Allow Silverline to read your Photos library in \(Device.isMac ? "System" : "iPhone") Settings to import RAW photos."
             return
         }
         var imported = 0, restored = 0, skipped = 0
@@ -229,7 +229,7 @@ struct FreeSpaceView: View {
                 }
                 Section {
                     row("Backed up to Google Drive", summary.developments)
-                    Button("Remove from iPhone (\(PhotosArchive.format(summary.developments.bytes)))", role: .destructive) { confirming = .developments }
+                    Button("Remove from \(Device.name) (\(PhotosArchive.format(summary.developments.bytes)))", role: .destructive) { confirming = .developments }
                         .disabled(busy || summary.developments.frames.isEmpty)
                     row("Not backed up yet", summary.waitingDevelopments)
                 } header: {
@@ -239,7 +239,7 @@ struct FreeSpaceView: View {
                 }
                 Section {
                     row("Backed up to Google Drive", summary.originals)
-                    Button("Remove from iPhone (\(PhotosArchive.format(summary.originals.bytes)))", role: .destructive) { confirming = .originals }
+                    Button("Remove from \(Device.name) (\(PhotosArchive.format(summary.originals.bytes)))", role: .destructive) { confirming = .originals }
                         .disabled(busy || summary.originals.frames.isEmpty)
                     row("Not backed up yet", summary.waitingOriginals)
                 } header: {
@@ -250,9 +250,9 @@ struct FreeSpaceView: View {
                 if !summary.captures.frames.isEmpty || !summary.waitingCaptures.frames.isEmpty {
                     Section {
                         row("Backed up to Google Drive", summary.captures)
-                        Button("Remove from iPhone (\(PhotosArchive.format(summary.removableCaptures.bytes)))", role: .destructive) { confirmingCaptures = true }
+                        Button("Remove from \(Device.name) (\(PhotosArchive.format(summary.removableCaptures.bytes)))", role: .destructive) { confirmingCaptures = true }
                             .disabled(busy || summary.removableCaptures.frames.isEmpty)
-                            .confirmationDialog("Remove \(summary.removableCaptures.frames.count) recordings and their developments from this iPhone?",
+                            .confirmationDialog("Remove \(summary.removableCaptures.frames.count) recordings and their developments from this \(Device.name)?",
                                                 isPresented: $confirmingCaptures, titleVisibility: .visible) {
                                 Button("Remove", role: .destructive) { removeCaptures() }
                             } message: {
@@ -262,7 +262,7 @@ struct FreeSpaceView: View {
                     } header: {
                         Text("Videos, HDR brackets and multiple exposures")
                     } footer: {
-                        Text("What the camera recorded, before development. Removing one also removes its developed film or scan, so the button can free more than the size above. A thumbnail and the settings stay. Frames marked Keep on iPhone are left alone.")
+                        Text("What the camera recorded, before development. Removing one also removes its developed film or scan, so the button can free more than the size above. A thumbnail and the settings stay. Frames marked Keep on \(Device.name) are left alone.")
                     }
                 }
                 if !summary.leftovers.isEmpty {
@@ -303,7 +303,7 @@ struct FreeSpaceView: View {
         .onAppear(perform: refresh)
         .onChange(of: sync.states) { refresh() }
         .interactiveDismissDisabled(busy)
-        .confirmationDialog(confirming == .originals ? "Remove originals from this iPhone?" : "Remove developments from this iPhone?",
+        .confirmationDialog(confirming == .originals ? "Remove originals from this \(Device.name)?" : "Remove developments from this \(Device.name)?",
                             isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                             titleVisibility: .visible, presenting: confirming) { kind in
             Button("Remove", role: .destructive) {
@@ -362,7 +362,7 @@ struct FreeSpaceView: View {
         working = true
         Task {
             let removed = await sync.removeDownloads(ids)
-            if removed == ids.count { library.notice = "Removed \(removed) frames from this iPhone. They stay in Google Drive." }
+            if removed == ids.count { library.notice = "Removed \(removed) frames from this \(Device.name). They stay in Google Drive." }
             working = false
             refresh()
         }

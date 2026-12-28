@@ -38,6 +38,8 @@ struct DriveFrameManifest: Codable, Sendable {
     let header: FrameBackup.Header
     let backedUpAt: Date
     let blobs: [String: String]
+    /// The installation that made this version. Versions from before this was recorded have none.
+    var device: String?
 }
 
 struct DriveFrameVersion: Identifiable, Sendable {
@@ -89,6 +91,16 @@ extension DriveLibrary {
     /// A complete version with exactly these files is already in Drive.
     func current(_ header: FrameBackup.Header) -> DriveFrameVersion? {
         versions.first { $0.complete && $0.header.frameID == header.frameID && $0.header.fingerprint == header.fingerprint }
+    }
+
+    /// A frame's newest version, if another device made it after this one last agreed with
+    /// Drive on `known`. It must still have everything the frame has here.
+    func newer(_ frame: Frame, than known: String, device: String) -> DriveFrameVersion? {
+        guard let version = latest[frame.id], version.id != known, let maker = version.manifest.device, maker != device,
+              version.header.originalIncluded || !frame.originalAvailable,
+              version.header.scanIncluded || frame.finishedID == nil else { return nil }
+        if let agreed = versions.first(where: { $0.id == known }), agreed.manifest.backedUpAt >= version.manifest.backedUpAt { return nil }
+        return version
     }
 
     /// A frame's complete versions, newest first.
@@ -436,11 +448,14 @@ actor GoogleDriveAPI: DriveStore {
 actor DriveFrameBackup {
     private let store: any DriveStore
     private let cache: URL?
+    private let device: String?
     /// Version records are immutable, so they are cached by Drive file ID and
     /// reused only while their bytes still match Drive's SHA-256.
-    init(store: any DriveStore, cache: URL? = DriveFrameBackup.defaultCache) {
+    /// `device` names this installation in the versions it writes.
+    init(store: any DriveStore, cache: URL? = DriveFrameBackup.defaultCache, device: String? = nil) {
         self.store = store
         self.cache = cache
+        self.device = device
     }
 
     static var defaultCache: URL? { FrameBackup.kept("DriveVersions", cached: "DriveVersions") }
@@ -605,7 +620,7 @@ actor DriveFrameBackup {
         for entry in prepared.header.entries where references[entry.sha256] == nil {
             throw FilmError.message("A Drive object could not be verified.")
         }
-        let manifest = DriveFrameManifest(format: 1, header: prepared.header, backedUpAt: Date(), blobs: references)
+        let manifest = DriveFrameManifest(format: 1, header: prepared.header, backedUpAt: Date(), blobs: references, device: device)
         let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try FrameBackup.encode(manifest).write(to: temporary, options: .atomic)
@@ -721,7 +736,9 @@ actor DriveFrameBackup {
         try? FileManager.default.removeItem(at: cache.appending(path: versionID + ".json"))
     }
 
-    func restore(_ version: DriveFrameVersion, in library: DriveLibrary, to stage: URL) async throws -> Frame {
+    /// `local` has files already on this device by SHA-256, which are copied instead of
+    /// downloaded. They are verified like the rest.
+    func restore(_ version: DriveFrameVersion, in library: DriveLibrary, to stage: URL, local: [String: URL] = [:]) async throws -> Frame {
         let header = version.header
         try FrameBackup.validateHeader(header)
         let manager = FileManager.default
@@ -733,7 +750,8 @@ actor DriveFrameBackup {
             guard let object = library.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) else { throw FilmError.message("A required backup file is missing from Google Drive.") }
             let target = stage.appending(path: entry.path)
             try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try await store.download(id: object.id, to: target)
+            if let source = local[entry.sha256] { try manager.copyItem(at: source, to: target) }
+            else { try await store.download(id: object.id, to: target) }
             let (size, hash) = try FrameBackup.digestFile(target)
             guard size == entry.bytes, hash == entry.sha256 else { throw FilmError.message("Downloaded backup file failed checksum verification.") }
         }

@@ -93,7 +93,7 @@ struct DriveBackupView: View {
                                     Text(record.header.date.formatted(date: .abbreviated, time: .shortened)).font(.caption)
                                     Text(record.header.originalIncluded ? "Original included" : "Scan / metadata only").font(.caption2)
                                     Text("Version \(record.backedUpAt.formatted(date: .abbreviated, time: .shortened))").font(.caption2)
-                                    if library.frames.contains(where: { $0.id == record.header.frameID }) { Text("Already on iPhone · restores a copy").font(.caption2) }
+                                    if library.frames.contains(where: { $0.id == record.header.frameID }) { Text("Already on \(Device.name) · restores a copy").font(.caption2) }
                                 }.foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: selected.contains(record.id) ? "checkmark.circle.fill" : "circle")

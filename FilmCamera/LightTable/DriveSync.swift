@@ -95,6 +95,7 @@ enum FrameSync: Equatable, Sendable {
         static let deleted = "driveDeletedFrames"
         /// Version 2: earlier confirmations could accept a backup that lost files to Free up space.
         static let confirmed = "driveConfirmedFrames2"
+        static let device = "driveDevice"
         static let optimize = "driveOptimizeStorage", keep = "driveKeepOnIPhone", opened = "frameLastOpened"
     }
     private static let log = Logger(subsystem: "app.silverline", category: "DriveSync")
@@ -118,6 +119,10 @@ enum FrameSync: Equatable, Sendable {
     private var manualCellular: Bool?
     private var debounce: Task<Void, Never>?
     private var deleted: Set<UUID>
+    /// Names this installation in the versions it makes, so another device's can be told apart.
+    private let device: String
+    /// When a frame confirmed in Drive was first missing from it.
+    private var missing: [UUID: Date] = [:]
     private let monitor = NWPathMonitor()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var service: (account: String, backup: DriveFrameBackup)?
@@ -128,6 +133,8 @@ enum FrameSync: Equatable, Sendable {
         automatic = defaults.object(forKey: Keys.automatic) as? Bool ?? true
         useCellular = defaults.bool(forKey: Keys.cellular)
         deleted = Set((defaults.stringArray(forKey: Keys.deleted) ?? []).compactMap(UUID.init))
+        device = defaults.string(forKey: Keys.device) ?? UUID().uuidString
+        defaults.set(device, forKey: Keys.device)
         optimize = defaults.bool(forKey: Keys.optimize)
         keep = Set((defaults.stringArray(forKey: Keys.keep) ?? []).compactMap(UUID.init))
         lastOpened = (defaults.dictionary(forKey: Keys.opened) as? [String: Date]) ?? [:]
@@ -218,7 +225,7 @@ enum FrameSync: Equatable, Sendable {
         if let service, service.account == account { return service.backup }
         let backup = DriveFrameBackup(store: GoogleDriveAPI(
             account: account, transfers: .shared, cellular: { [weak self] in await self?.cellularAllowed ?? false },
-            token: { try await DriveSignIn.token(account: account) }))
+            token: { try await DriveSignIn.token(account: account) }), device: device)
         service = (account, backup)
         return backup
     }
@@ -268,6 +275,15 @@ enum FrameSync: Equatable, Sendable {
     /// Returning to the app rereads Drive at most this often, to pick up other devices.
     static let refreshInterval: TimeInterval = 300
 
+    /// A Mac window can stay open for days without becoming active again, so look for
+    /// changes from other devices regularly.
+    func followDrive() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(Self.refreshInterval))
+            if signedIn, online, !running { kick(after: .zero, refresh: true) }
+        }
+    }
+
     func becameActive() {
         let stale = lastRefresh.map { Date().timeIntervalSince($0) > Self.refreshInterval } ?? true
         kick(after: .zero, refresh: stale)
@@ -313,18 +329,22 @@ enum FrameSync: Equatable, Sendable {
                 snapshot = cloud
             } else { return }
             var changedDrive = refreshed
+            if refreshed { removeDeletedElsewhere(snapshot) }
+            await takeNewer(snapshot, backup: backup)
             let present = Set(snapshot.versions.lazy.filter(\.complete).map(\.id))
             let directory = library.directory
             var work: [(Frame, String)] = []
             for frame in library.frames {
                 if frame.driveOnly { states[frame.id] = .driveOnly; continue }
-                if deleted.contains(frame.id) { states[frame.id] = nil; continue }
+                if deleted.contains(frame.id) || missing[frame.id] != nil { states[frame.id] = nil; continue }
                 if frame.state == .developing || frame.state == .queued || library.active == frame.id {
                     states[frame.id] = .pending
                     continue
                 }
                 let record = Self.record(frame)
-                if let known = confirmed[frame.id.uuidString], known.record == record, present.contains(known.version) {
+                // An unchanged frame that another device has since changed is behind Drive, not ahead.
+                if let known = confirmed[frame.id.uuidString], known.record == record,
+                   present.contains(known.version) || snapshot.newer(frame, than: known.version, device: device) != nil {
                     states[frame.id] = .synced
                     continue
                 }
@@ -420,9 +440,9 @@ enum FrameSync: Equatable, Sendable {
             // Replaced versions and their files only appear after uploads or a fresh listing.
             if changedDrive && online {
                 if let (kept, _) = try? await backup.prune(snapshot) { snapshot = kept }
-                // Files of frames still waiting may already be in Drive; keep those for a day.
-                let waiting = states.values.contains { if case .failed = $0 { true } else { $0 == .pending } }
-                snapshot = await cleanUp(snapshot, backup: backup, before: waiting ? Date().addingTimeInterval(-86_400) : nil)
+                // A recent file no version uses may belong to a frame this or another device is
+                // still uploading, which can take days.
+                snapshot = await cleanUp(snapshot, backup: backup, before: Date().addingTimeInterval(-7 * 86_400))
             }
             cloud = snapshot
             lastSynced = Date()
@@ -480,17 +500,107 @@ enum FrameSync: Equatable, Sendable {
     }
 
     /// Frames in Drive that are not on the iPhone appear in the Light Table as Drive-only frames.
+    /// One that already does takes the record of a newer version made elsewhere.
     private func addPlaceholders(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async {
-        for (id, version) in snapshot.latest where !deleted.contains(id) {
-            if let frame = library.frames.first(where: { $0.id == id }) {
-                if frame.driveOnly, frame.driveVersion != version.id { try? library.updateDriveVersion(frame: id, version: version.id) }
-                continue
+        let local = Dictionary(library.frames.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var wanted = snapshot.latest.values.filter { version in
+            guard !deleted.contains(version.header.frameID) else { return false }
+            guard let frame = local[version.header.frameID] else { return true }
+            return frame.driveOnly && frame.driveVersion != version.id
+        }.sorted { $0.header.date > $1.header.date }[...]
+        guard !wanted.isEmpty else { return }
+        let total = wanted.count
+        var done = 0
+        reading = (0, total)
+        defer { reading = nil }
+        await withTaskGroup(of: (DriveFrameVersion, Frame?).self) { group in
+            func launch() {
+                guard let version = wanted.popFirst() else { return }
+                group.addTask { (version, try? await backup.record(version, in: snapshot)) }
             }
+            // A new device reads a record for every frame, so ask for several at once.
+            for _ in 0..<8 { launch() }
+            while let (version, record) = await group.next() {
+                launch()
+                done += 1
+                reading = (done, total)
+                guard let record, !deleted.contains(record.id) else { continue }
+                if library.frames.contains(where: { $0.id == record.id }) {
+                    try? library.updatePlaceholder(record, version: version.id, thumbnail: version.header.thumbnail)
+                } else {
+                    try? library.addDrivePlaceholder(record, version: version.id, thumbnail: version.header.thumbnail)
+                }
+            }
+        }
+    }
+
+    /// Brings frames up to date that another device changed since they were last synced here.
+    /// A frame also changed here is left alone, and its next backup becomes the current version.
+    private func takeNewer(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async {
+        guard uploadsAllowed else { return }
+        let directory = library.directory
+        for frame in library.frames where !frame.driveOnly && !deleted.contains(frame.id) && !viewing.contains(frame.id) && library.canReplace(frame.id) {
+            let id = frame.id, record = Self.record(frame)
+            guard let known = confirmed[id.uuidString], known.record == record,
+                  let version = snapshot.newer(frame, than: known.version, device: device) else { continue }
+            let before = states[id]
+            states[id] = .downloading
+            let stage = directory.appending(path: ".download-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: stage) }
             do {
-                let record = try await backup.record(version, in: snapshot)
-                guard !deleted.contains(id), !library.frames.contains(where: { $0.id == id }) else { continue }
-                try library.addDrivePlaceholder(record, version: version.id, thumbnail: version.header.thumbnail)
-            } catch { continue }
+                if frame.freed {
+                    // Files were removed here to save space, so don't bring them all back.
+                    let latest = try await backup.record(version, in: snapshot)
+                    guard unchanged(id, record: record), !viewing.contains(id) else { states[id] = before; continue }
+                    try library.offloadToDrive(frame: id, version: known.version)
+                    try library.updatePlaceholder(latest, version: version.id, thumbnail: version.header.thumbnail)
+                    states[id] = .driveOnly
+                    continue
+                }
+                let previous = snapshot.headers(id)
+                let entries = try await Task.detached(priority: .utility) {
+                    try FrameBackup.prepare(frame: frame, library: directory, previous: previous).header.entries
+                }.value
+                let folder = frame.folder(in: directory)
+                let local = Dictionary(entries.filter { $0.path != "frame.json" }.map { ($0.sha256, folder.appending(path: $0.path)) },
+                                       uniquingKeysWith: { first, _ in first })
+                let latest = try await backup.restore(version, in: snapshot, to: stage, local: local)
+                guard unchanged(id, record: record), !viewing.contains(id) else { states[id] = before; continue }
+                try library.adoptNewer(latest, staged: stage)
+                if let adopted = library.frames.first(where: { $0.id == id }) {
+                    confirm(id, record: Self.record(adopted), version: version.id)
+                    saveConfirmed()
+                }
+                states[id] = .synced
+                Self.log.notice("Took a newer version of \(id.uuidString, privacy: .public) made on another device")
+            } catch {
+                states[id] = before
+                Self.log.error("Could not take a newer version of \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    /// Frames deleted everywhere on another device. One kept only in Drive has nothing left
+    /// behind it. On the Mac, an unchanged download goes to the Trash; the iPhone keeps its
+    /// copy, which may be the only one, and backs it up again.
+    private func removeDeletedElsewhere(_ snapshot: DriveLibrary) {
+        // An empty or partly unreadable listing says nothing about any one frame.
+        guard snapshot.unreadable == 0, !snapshot.versions.isEmpty else { missing = [:]; return }
+        let stored = Set(snapshot.versions.map(\.header.frameID))
+        let gone = library.frames.filter { frame in
+            !stored.contains(frame.id) && (frame.driveOnly || Device.isMac && confirmed[frame.id.uuidString]?.record == Self.record(frame))
+        }
+        // Most of the library missing means another account or folder, not deletions.
+        guard gone.count <= max(20, library.frames.count / 2) else { missing = [:]; return }
+        let ids = Set(gone.map(\.id))
+        missing = missing.filter { ids.contains($0.key) }
+        for frame in gone {
+            // Drive can take a few minutes to list a new file.
+            let since = missing[frame.id] ?? Date()
+            missing[frame.id] = since
+            guard Date().timeIntervalSince(since) > 600, library.canReplace(frame.id) else { continue }
+            if frame.driveOnly { try? library.delete(frame.id) } else { try? library.trash(frame.id) }
+            if !library.frames.contains(where: { $0.id == frame.id }) { missing[frame.id] = nil; states[frame.id] = nil }
         }
     }
 
@@ -605,7 +715,7 @@ enum FrameSync: Equatable, Sendable {
                     freed += bytes
                 } catch { kept += 1 }
             }
-            library.notice = "Removed \(removed) \(kind == .developments ? "developments" : "originals") from this iPhone, freeing \(PhotosArchive.format(freed)). They stay in Google Drive."
+            library.notice = "Removed \(removed) \(kind == .developments ? "developments" : "originals") from this \(Device.name), freeing \(PhotosArchive.format(freed)). They stay in Google Drive."
                 + (kept > 0 ? " \(kept) aren't fully backed up yet and were kept." : "")
         } catch { library.notice = error.localizedDescription }
         kick()
@@ -617,7 +727,21 @@ enum FrameSync: Equatable, Sendable {
         return (!frame.scanArchived || header.scanIncluded) && (frame.originalArchived != true || header.originalIncluded)
     }
 
-    /// Restores the files of a Drive-only or freed frame to the iPhone.
+    /// Develops frames, downloading the originals that are only in Drive first. Each one
+    /// joins the queue as it arrives, so developing overlaps the next download.
+    func develop(_ ids: [UUID], stock: Stock?) async {
+        let here = ids.filter { id in library.frames.first { $0.id == id }?.originalAvailable == true }
+        library.enqueue(here, stock: stock)
+        for id in ids where !here.contains(id) {
+            if let frame = library.frames.first(where: { $0.id == id }), signedIn, frame.driveOnly || canDownloadFreed(frame) { await download(id) }
+            guard let frame = library.frames.first(where: { $0.id == id }) else { continue }
+            // The download reports its own failure.
+            if frame.driveOnly && signedIn { continue }
+            library.enqueue([id], stock: stock)
+        }
+    }
+
+    /// Restores the files of a Drive-only or freed frame to this device.
     func download(_ id: UUID) async {
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
         guard let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly || frame.freed, states[id] != .downloading else { return }

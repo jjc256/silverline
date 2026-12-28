@@ -37,16 +37,20 @@ struct GoogleDriveView: View {
                         }
                         .disabled(!sync.uploading.isEmpty && !sync.waitingForWiFi || !sync.online)
                     } header: { Text("Backup") } footer: {
-                        Text("With automatic backup on, new and changed frames upload on their own. Up to 40 frames are queued at a time and continue when you leave Silverline or lock the iPhone, but stop if you swipe it closed in the app switcher. They are fastest while this screen is open, which keeps the iPhone awake. Each frame is recorded only after Drive confirms every file's checksum, and only its current version is kept. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
+                        if Device.isMac {
+                            Text("Frames from your iPhone appear here and download when you open or develop them. What you develop or import on this Mac uploads on its own, and your iPhone picks it up the next time you open Silverline there. If a frame changes on both before they sync, the one backed up last becomes the current version.")
+                        } else {
+                            Text("With automatic backup on, new and changed frames upload on their own. Up to 40 frames are queued at a time and continue when you leave Silverline or lock the iPhone, but stop if you swipe it closed in the app switcher. They are fastest while this screen is open, which keeps the iPhone awake. Each frame is recorded only after Drive confirms every file's checksum, and only its current version is kept. To free space, long-press a backed-up frame and choose Remove download: only its thumbnail and settings stay on the iPhone, and it downloads again when you open it.")
+                        }
                     }
                     Section {
-                        Toggle("Optimize iPhone Storage", isOn: $sync.optimize)
+                        Toggle("Optimize \(Device.name) Storage", isOn: $sync.optimize)
                         if let last = sync.lastOptimized {
                             Text("Removed \(last.count) downloads \(last.date.formatted(.relative(presentation: .named))) to free space.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     } footer: {
-                        Text("When free space drops below \(sync.reserveText), Silverline removes downloads of the backed-up frames you have not opened for the longest, until there is room again. Nothing is deleted from Google Drive. Frames opened in the last \(DriveSync.recentDays) days and frames marked Keep on iPhone keep their downloads.")
+                        Text("When free space drops below \(sync.reserveText), Silverline removes downloads of the backed-up frames you have not opened for the longest, until there is room again. Nothing is deleted from Google Drive. Frames opened in the last \(DriveSync.recentDays) days and frames marked Keep on \(Device.name) keep their downloads.")
                     }
                     Section("Restore") {
                         NavigationLink("Browse backups") { DriveBackupBrowser(library: library) }

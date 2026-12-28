@@ -351,7 +351,7 @@ enum FrameBackup {
         if let expected, expected.header.frameID != header.frameID || expected.header.fingerprint != header.fingerprint { throw FilmError.message("The selected backup doesn't match its index.") }
         let manager = FileManager.default
         if let capacity = try stage.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, capacity < header.payloadBytes {
-            throw FilmError.message("Free up space on this iPhone before restoring this frame.")
+            throw FilmError.message("Free up space on this \(Device.name) before restoring this frame.")
         }
         try manager.createDirectory(at: stage, withIntermediateDirectories: false)
         for entry in header.entries {

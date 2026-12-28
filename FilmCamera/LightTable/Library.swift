@@ -137,6 +137,15 @@ struct VideoPreviewRequest: Equatable, Sendable {
     let turns: Int
 }
 
+/// The device Silverline is running on, as named in its text.
+enum Device {
+    #if targetEnvironment(macCatalyst)
+    static let isMac = true, name = "Mac"
+    #else
+    static let isMac = false, name = "iPhone"
+    #endif
+}
+
 @MainActor @Observable final class Library {
     private(set) var frames: [Frame] = []
     private(set) var active: UUID?
@@ -579,21 +588,48 @@ struct VideoPreviewRequest: Equatable, Sendable {
         frames.sort { $0.date > $1.date }
     }
 
-    /// Points a Drive-only frame at a newer version, for example one backed up from another device.
-    func updateDriveVersion(frame id: UUID, version: String) throws {
-        guard var frame = frames.first(where: { $0.id == id }), frame.driveOnly, frame.driveVersion != version else { return }
+    /// Points a Drive-only frame at a newer version, for example one developed on another device.
+    func updatePlaceholder(_ record: Frame, version: String, thumbnail: Data?) throws {
+        guard let current = frames.first(where: { $0.id == record.id }), current.driveOnly, current.driveVersion != version else { return }
+        var frame = record
+        if frame.state == .queued || frame.state == .developing { frame.state = .paused }
         frame.markDriveOnly(version)
+        if let thumbnail { try thumbnail.write(to: frame.folder(in: directory).appending(path: Self.thumbnailName), options: .atomic) }
         try save(frame)
+    }
+
+    /// Whether another device's newer version can take this frame's place now.
+    func canReplace(_ id: UUID) -> Bool {
+        guard let frame = frames.first(where: { $0.id == id }) else { return false }
+        return active != id && frame.state != .developing && frame.state != .queued && !rotating.contains(id)
+            && (frame.finishedID.map { retainedRuns[$0] == nil } ?? true)
+    }
+
+    /// Replaces a frame with a newer version of it that another device made and Drive verified.
+    func adoptNewer(_ record: Frame, staged: URL) throws {
+        guard canReplace(record.id) else { throw FilmError.message("Wait for this frame to finish developing.") }
+        try replace(record, staged: staged)
+    }
+
+    /// Moves a frame that was deleted everywhere from another device to the Mac's Trash.
+    func trash(_ id: UUID) throws {
+        guard canReplace(id), let frame = frames.first(where: { $0.id == id }) else { return }
+        try files.trashItem(at: frame.folder(in: directory), resultingItemURL: nil)
+        frames.removeAll { $0.id == id }
     }
 
     /// Replaces a frame whose files are missing here with its complete, verified download.
     func adoptDownload(_ record: Frame, staged: URL) throws {
         guard let current = frames.first(where: { $0.id == record.id }), current.driveOnly || current.freed else {
-            throw FilmError.message("This frame is already on the iPhone.")
+            throw FilmError.message("This frame is already on the \(Device.name).")
         }
         guard active != record.id, current.state != .developing, current.state != .queued else {
             throw FilmError.message("Wait for development to finish before downloading this frame.")
         }
+        try replace(record, staged: staged)
+    }
+
+    private func replace(_ record: Frame, staged: URL) throws {
         var frame = record
         frame.markDriveOnly(nil)
         if frame.state == .queued || frame.state == .developing {

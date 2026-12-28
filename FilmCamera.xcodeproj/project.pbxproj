@@ -50,9 +50,14 @@
 		4A0B97115BC13E6884DE76E6 = { isa = XCBuildConfiguration; name = Debug; baseConfigurationReference = A2C2D3E4F5A6B7C8D9E0F108; buildSettings = {
 PRODUCT_NAME = Silverline;
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-PRODUCT_BUNDLE_IDENTIFIER = app.silverline.filmcamera;
+PRODUCT_BUNDLE_IDENTIFIER = "$(SILVERLINE_BUNDLE_ID:default=app.silverline.filmcamera)";
 SWIFT_VERSION = 6.0;
 TARGETED_DEVICE_FAMILY = 1;
+"TARGETED_DEVICE_FAMILY[sdk=macosx*]" = 6;
+SUPPORTS_MACCATALYST = YES;
+DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
+"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = FilmCamera/Mac.entitlements;
+INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
 GENERATE_INFOPLIST_FILE = YES;
 INFOPLIST_FILE = FilmCamera/Info.plist;
 INFOPLIST_KEY_CFBundleDisplayName = Silverline;
@@ -69,9 +74,14 @@ MARKETING_VERSION = 0.2.46;
 		F4A44393B0A9D71501AA8E1E = { isa = XCBuildConfiguration; name = Release; baseConfigurationReference = A2C2D3E4F5A6B7C8D9E0F108; buildSettings = {
 PRODUCT_NAME = Silverline;
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-PRODUCT_BUNDLE_IDENTIFIER = app.silverline.filmcamera;
+PRODUCT_BUNDLE_IDENTIFIER = "$(SILVERLINE_BUNDLE_ID:default=app.silverline.filmcamera)";
 SWIFT_VERSION = 6.0;
 TARGETED_DEVICE_FAMILY = 1;
+"TARGETED_DEVICE_FAMILY[sdk=macosx*]" = 6;
+SUPPORTS_MACCATALYST = YES;
+DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
+"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = FilmCamera/Mac.entitlements;
+INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
 GENERATE_INFOPLIST_FILE = YES;
 INFOPLIST_FILE = FilmCamera/Info.plist;
 INFOPLIST_KEY_CFBundleDisplayName = Silverline;
