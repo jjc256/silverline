@@ -84,7 +84,7 @@ protocol DriveStore: Sendable {
     func createFolder(name: String, parent: String?, properties: [String: String]) async throws -> DriveFile
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile
     func download(id: String, to destination: URL) async throws
-    /// Downloads a file of a known size, reporting how many more bytes have arrived.
+    /// Downloads a file of a known size, reporting how many more bytes have arrived, or fewer after a retry.
     func download(id: String, bytes: Int64, to destination: URL, progress: @escaping @Sendable (Int64) async -> Void) async throws
     func delete(id: String) async throws
 }
@@ -133,6 +133,14 @@ extension DriveStore {
 private struct DriveInterruption: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+/// Follows a request's bytes as they arrive.
+private final class ArrivalWatcher: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    var received: Int64 { lock.withLock { task }?.countOfBytesReceived ?? 0 }
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
 }
 
 /// Limits how many small requests run at once.
@@ -464,9 +472,8 @@ actor GoogleDriveAPI: DriveStore {
                 group.addTask {
                     try await self.fetching.run {
                         try Task.checkCancellation()
-                        let part = try await self.part(id, from: start, to: min(start + self.partBytes, bytes) - 1)
+                        let part = try await self.part(id, from: start, to: min(start + self.partBytes, bytes) - 1, progress: progress)
                         try await self.write(part, to: destination, at: start)
-                        await progress(Int64(part.count))
                     }
                 }
             }
@@ -474,7 +481,9 @@ actor GoogleDriveAPI: DriveStore {
         }
     }
 
-    private func part(_ id: String, from first: Int64, to last: Int64) async throws -> Data {
+    /// Parts share the connection and finish together, so `progress` follows each one as it
+    /// arrives. A part that fails takes back what it reported.
+    private func part(_ id: String, from first: Int64, to last: Int64, progress: @escaping @Sendable (Int64) async -> Void) async throws -> Data {
         let address = url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"])
         return try await retrying {
             var req = try await request(address)
@@ -482,10 +491,27 @@ actor GoogleDriveAPI: DriveStore {
             req.timeoutInterval = 45
             req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("bytes=\(first)-\(last)", forHTTPHeaderField: "Range")
-            let (data, response) = try await session.data(for: req)
-            _ = try checked(response, data: data, allowed: [206])
-            guard data.count == Int(last - first + 1) else { throw URLError(.networkConnectionLost) }
-            return data
+            let size = last - first + 1, watcher = ArrivalWatcher()
+            let reporting = Task {
+                var reported: Int64 = 0
+                while (try? await Task.sleep(for: .milliseconds(200))) != nil {
+                    let arrived = min(size, watcher.received)
+                    if arrived > reported { await progress(arrived - reported); reported = arrived }
+                }
+                return reported
+            }
+            do {
+                let (data, response) = try await session.data(for: req, delegate: watcher)
+                _ = try checked(response, data: data, allowed: [206])
+                guard data.count == Int(size) else { throw URLError(.networkConnectionLost) }
+                reporting.cancel()
+                await progress(size - reporting.value)
+                return data
+            } catch {
+                reporting.cancel()
+                await progress(-(await reporting.value))
+                throw error
+            }
         }
     }
 

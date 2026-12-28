@@ -2,7 +2,7 @@
 
 Prints its port. Names starting with these words fail once: drop (connection closes halfway),
 busy (503), limited (403 rate limit), expire (drops halfway, then forgets the session).
-A download of a name starting with cut closes halfway through one part. GET /stats reports what arrived. DRIVE_LATENCY adds seconds to every reply, and DRIVE_RATE limits
+A download of a name starting with cut closes halfway through one part, and slow trickles. GET /stats reports what arrived. DRIVE_LATENCY adds seconds to every reply, and DRIVE_RATE limits
 all connections together to that many bytes per second.
 """
 import hashlib, json, os, re, threading, time, uuid
@@ -81,10 +81,14 @@ class Handler(BaseHTTPRequestHandler):
         cut = self.first(item["name"], "cut")
         if cut:
             data = data[:len(data) // 2]
-        pace(len(data))
-        with lock:
-            stats["sent"] += len(data)
-        self.wfile.write(data)
+        for at in range(0, len(data), 1 << 16):
+            chunk = data[at:at + (1 << 16)]
+            pace(len(chunk))
+            if item["name"].startswith("slow"):
+                time.sleep(0.03)
+            with lock:
+                stats["sent"] += len(chunk)
+            self.wfile.write(chunk)
         if cut:
             self.close_connection = True
             self.connection.close()

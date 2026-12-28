@@ -15,8 +15,8 @@ import Foundation
         func stats() async throws -> Stats {
             try JSONDecoder().decode(Stats.self, from: try await URLSession.shared.data(from: host.appending(path: "stats")).0)
         }
-        func client(_ transfers: DriveTransfers, token: String? = "test") -> GoogleDriveAPI {
-            GoogleDriveAPI(account: "a", transfers: transfers, host: host, retryDelay: .milliseconds(20),
+        func client(_ transfers: DriveTransfers, token: String? = "test", retryDelay: Duration = .milliseconds(20)) -> GoogleDriveAPI {
+            GoogleDriveAPI(account: "a", transfers: transfers, host: host, retryDelay: retryDelay,
                            token: { if let token { return token }; throw FilmError.message("Signed out.") })
         }
         func make(_ name: String, _ bytes: Int) throws -> (url: URL, bytes: Int64, sha: String) {
@@ -59,9 +59,9 @@ import Foundation
         // After a relaunch, the upload continues from the saved session, needing no new one.
         let cut = try make("drop-relaunch", large)
         before = after
-        let first = client(transfers)
+        let first = client(transfers, retryDelay: .seconds(20))
         do {
-            // Retries wait 20 ms at least, so cancelling at the drop leaves the file half sent.
+            // A long wait before the retry leaves time to cancel at the drop, with the file half sent.
             let task = Task { try await send(first, "drop-relaunch", cut) }
             while try await stats().received - before.received < large / 2 { try await Task.sleep(for: .milliseconds(1)) }
             task.cancel()
@@ -98,8 +98,8 @@ import Foundation
         do { _ = try await send(api, "changed", changed); preconditionFailure("A changed file was accepted.") } catch {}
 
         // Downloads arrive exactly, report every byte once, and a drop repeats only its own part.
-        actor Counter { var bytes: Int64 = 0; func add(_ count: Int64) { bytes += count } }
-        for (name, size) in [("whole", large + 12_345), ("cut", large), ("tiny", 1)] {
+        actor Counter { var bytes: Int64 = 0, first: Int64 = 0; func add(_ count: Int64) { if first == 0 { first = count }; bytes += count } }
+        for (name, size) in [("whole", large + 12_345), ("cut", large), ("slow", 8 * 1024 * 1024), ("tiny", 1)] {
             let source = try make(name, size), stored = try await send(api, name, source)
             let target = root.appending(path: name + "-back"), counter = Counter()
             before = try await stats()
@@ -110,6 +110,9 @@ import Foundation
             precondition(arrived == source.sha, "\(name) did not arrive exactly.")
             precondition(counted == source.bytes, "\(name) reported \(counted) of \(source.bytes) bytes.")
             precondition(after.sent - before.sent <= size + (name == "cut" ? 1 << 20 : 0), "\(name) was downloaded again: \(after.sent - before.sent) bytes.")
+            // Progress starts with the first bytes, not when the first whole part is in.
+            let first = await counter.first
+            if name == "slow" { precondition(first > 0 && first < 1 << 20, "Progress waited for \(first) bytes.") }
             if name == "cut" { precondition(after.sent - before.sent == size + (1 << 20), "The connection was not dropped.") }
         }
         do { try await api.download(id: "gone", bytes: 10, to: root.appending(path: "gone")) { _ in }; preconditionFailure("A missing file was accepted.") }
