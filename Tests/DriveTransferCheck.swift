@@ -3,7 +3,7 @@ import Foundation
 /// Runs the real upload client against Tests/drive_server.py: large and small uploads,
 /// dropped connections, busy replies, expired sessions, and an app relaunch mid-upload.
 @main struct DriveTransferCheck {
-    struct Stats: Decodable { let received: Int, opened: Int, resumed: Int, tokens_on_session: Int, files: Int, sent: Int, names: [String] }
+    struct Stats: Decodable { let received: Int, opened: Int, resumed: Int, tokens_on_session: Int, files: Int, sent: Int, links: Int, names: [String] }
 
     static func main() async throws {
         let host = URL(string: "http://127.0.0.1:\(CommandLine.arguments[1])")!
@@ -112,6 +112,8 @@ import Foundation
             precondition(after.sent - before.sent <= size + (name == "cut" ? 1 << 20 : 0), "\(name) was downloaded again: \(after.sent - before.sent) bytes.")
             // Progress starts with the first bytes, not when the first whole part is in.
             let first = await counter.first
+            // Each part gets a connection of its own; a session would open only six.
+            if name == "whole" { precondition(after.links > 6, "Only \(after.links) connections carried the download.") }
             if name == "slow" { precondition(first > 0 && first < 1 << 20, "Progress waited for \(first) bytes.") }
             if name == "cut" { precondition(after.sent - before.sent == size + (1 << 20), "The connection was not dropped.") }
         }

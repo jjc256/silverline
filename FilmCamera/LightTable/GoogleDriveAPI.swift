@@ -181,9 +181,17 @@ actor GoogleDriveAPI: DriveStore {
     private let singleRequestBytes = 5 * 1024 * 1024
     /// Downloads come in parts this size, so a dropped connection loses little.
     private let partBytes: Int64 = 2 * 1024 * 1024
-    private let fetching = RequestGate(6)
+    /// Requests to one server normally share a connection, and over a long or lossy route each
+    /// connection is slow however many requests it carries. Parts use a session each, and so a
+    /// connection each: measured through a distant VPN, twelve were about nine times as fast as one.
+    private static let connections = 12
+    private let fetching = RequestGate(GoogleDriveAPI.connections)
+    private let lanes: [URLSession]
+    private var laneUse = [Int](repeating: 0, count: GoogleDriveAPI.connections)
     /// Tries in a row without any progress before a request fails.
     private static let attempts = 6
+
+    deinit { for lane in lanes { lane.finishTasksAndInvalidate() } }
 
     init(account: String, transfers: DriveTransfers, session: URLSession = .shared,
          host: URL = URL(string: "https://www.googleapis.com")!, retryDelay: Duration = .seconds(1),
@@ -193,6 +201,11 @@ actor GoogleDriveAPI: DriveStore {
         self.account = account
         self.transfers = transfers
         self.session = session
+        lanes = (0..<Self.connections).map { _ in
+            let configuration = session.configuration
+            configuration.urlCache = nil
+            return URLSession(configuration: configuration)
+        }
         self.retryDelay = retryDelay
         baseURL = host.appending(path: "drive/v3/")
         uploadURL = host.appending(path: "upload/drive/v3/files")
@@ -481,7 +494,15 @@ actor GoogleDriveAPI: DriveStore {
         }
     }
 
-    /// Parts share the connection and finish together, so `progress` follows each one as it
+    /// The least busy lane, starting with those most likely to be connected already.
+    private func onLane<T: Sendable>(_ operation: (URLSession) async throws -> T) async throws -> T {
+        let lane = laneUse.indices.min { laneUse[$0] < laneUse[$1] } ?? 0
+        laneUse[lane] += 1
+        defer { laneUse[lane] -= 1 }
+        return try await operation(lanes[lane])
+    }
+
+    /// Parts finish at about the same time, so `progress` follows each one as it
     /// arrives. A part that fails takes back what it reported.
     private func part(_ id: String, from first: Int64, to last: Int64, progress: @escaping @Sendable (Int64) async -> Void) async throws -> Data {
         let address = url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"])
@@ -501,7 +522,7 @@ actor GoogleDriveAPI: DriveStore {
                 return reported
             }
             do {
-                let (data, response) = try await session.data(for: req, delegate: watcher)
+                let (data, response) = try await onLane { try await $0.data(for: req, delegate: watcher) }
                 _ = try checked(response, data: data, allowed: [206])
                 guard data.count == Int(size) else { throw URLError(.networkConnectionLost) }
                 reporting.cancel()

@@ -9,7 +9,7 @@ import hashlib, json, os, re, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 lock = threading.Lock()
-files, contents, sessions, failed = {}, {}, {}, set()
+files, contents, sessions, failed, links = {}, {}, {}, set(), set()
 stats = {"received": 0, "opened": 0, "resumed": 0, "tokens_on_session": 0, "sent": 0}
 latency = float(os.environ.get("DRIVE_LATENCY", "0"))
 rate = float(os.environ.get("DRIVE_RATE", "0"))
@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/stats":
-            return self.reply(200, {**stats, "files": len(files), "names": [f["name"] for f in files.values()]})
+            return self.reply(200, {**stats, "files": len(files), "links": len(links), "names": [f["name"] for f in files.values()]})
         item = files.get(self.path.split("?")[0].rsplit("/", 1)[-1])
         if item and "alt=media" in self.path:
             return self.media(item)
@@ -67,6 +67,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def media(self, item):
         time.sleep(latency)
+        with lock:
+            links.add(self.client_address)
         data = contents[item["id"]]
         span = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
         if span:
