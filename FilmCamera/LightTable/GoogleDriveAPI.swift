@@ -84,6 +84,8 @@ protocol DriveStore: Sendable {
     func createFolder(name: String, parent: String?, properties: [String: String]) async throws -> DriveFile
     func upload(file: URL, name: String, parent: String, properties: [String: String], expectedBytes: Int64, expectedSHA256: String) async throws -> DriveFile
     func download(id: String, to destination: URL) async throws
+    /// Downloads a file of a known size, reporting how many more bytes have arrived.
+    func download(id: String, bytes: Int64, to destination: URL, progress: @escaping @Sendable (Int64) async -> Void) async throws
     func delete(id: String) async throws
 }
 
@@ -117,6 +119,13 @@ extension DriveLibrary {
             result[version.header.frameID] = version
         }
         return result
+    }
+}
+
+extension DriveStore {
+    func download(id: String, bytes: Int64, to destination: URL, progress: @escaping @Sendable (Int64) async -> Void) async throws {
+        try await download(id: id, to: destination)
+        await progress(bytes)
     }
 }
 
@@ -162,6 +171,9 @@ actor GoogleDriveAPI: DriveStore {
     private let asking = RequestGate(6)
     private let fields = "id,name,mimeType,size,sha256Checksum,appProperties,createdTime"
     private let singleRequestBytes = 5 * 1024 * 1024
+    /// Downloads come in parts this size, so a dropped connection loses little.
+    private let partBytes: Int64 = 2 * 1024 * 1024
+    private let fetching = RequestGate(6)
     /// Tries in a row without any progress before a request fails.
     private static let attempts = 6
 
@@ -442,6 +454,46 @@ actor GoogleDriveAPI: DriveStore {
             _ = try checked(response, data: Data())
             try FileManager.default.moveItem(at: temporary, to: destination)
         }
+    }
+
+    func download(id: String, bytes: Int64, to destination: URL, progress: @escaping @Sendable (Int64) async -> Void) async throws {
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        guard bytes > 0 else { return }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for start in stride(from: 0, to: bytes, by: Int64.Stride(partBytes)) {
+                group.addTask {
+                    try await self.fetching.run {
+                        try Task.checkCancellation()
+                        let part = try await self.part(id, from: start, to: min(start + self.partBytes, bytes) - 1)
+                        try await self.write(part, to: destination, at: start)
+                        await progress(Int64(part.count))
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    private func part(_ id: String, from first: Int64, to last: Int64) async throws -> Data {
+        let address = url(baseURL.appendingPathComponent("files").appendingPathComponent(id), query: ["alt": "media"])
+        return try await retrying {
+            var req = try await request(address)
+            // Ask again soon when nothing arrives, rather than waiting out a dead connection.
+            req.timeoutInterval = 45
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("bytes=\(first)-\(last)", forHTTPHeaderField: "Range")
+            let (data, response) = try await session.data(for: req)
+            _ = try checked(response, data: data, allowed: [206])
+            guard data.count == Int(last - first + 1) else { throw URLError(.networkConnectionLost) }
+            return data
+        }
+    }
+
+    private func write(_ part: Data, to file: URL, at offset: Int64) throws {
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        try handle.write(contentsOf: part)
     }
 }
 
@@ -737,23 +789,31 @@ actor DriveFrameBackup {
     }
 
     /// `local` has files already on this device by SHA-256, which are copied instead of
-    /// downloaded. They are verified like the rest.
-    func restore(_ version: DriveFrameVersion, in library: DriveLibrary, to stage: URL, local: [String: URL] = [:]) async throws -> Frame {
+    /// downloaded. They are verified like the rest. `progress` gets the bytes that have
+    /// arrived since its last call.
+    func restore(_ version: DriveFrameVersion, in library: DriveLibrary, to stage: URL, local: [String: URL] = [:],
+                 progress: @escaping @Sendable (Int64) async -> Void = { _ in }) async throws -> Frame {
         let header = version.header
         try FrameBackup.validateHeader(header)
         let manager = FileManager.default
         if let capacity = try stage.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
             capacity < header.payloadBytes { throw FilmError.message("Free up space before restoring this frame.") }
         try manager.createDirectory(at: stage, withIntermediateDirectories: false)
-        for entry in header.entries {
-            try Task.checkCancellation()
-            guard let object = library.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) else { throw FilmError.message("A required backup file is missing from Google Drive.") }
-            let target = stage.appending(path: entry.path)
-            try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let source = local[entry.sha256] { try manager.copyItem(at: source, to: target) }
-            else { try await store.download(id: object.id, to: target) }
-            let (size, hash) = try FrameBackup.digestFile(target)
-            guard size == entry.bytes, hash == entry.sha256 else { throw FilmError.message("Downloaded backup file failed checksum verification.") }
+        let store = store
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for entry in header.entries {
+                guard let object = library.blob(for: entry, preferred: version.manifest.blobs[entry.sha256]) else { throw FilmError.message("A required backup file is missing from Google Drive.") }
+                let target = stage.appending(path: entry.path)
+                try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let source = local[entry.sha256]
+                group.addTask {
+                    if let source { try FileManager.default.copyItem(at: source, to: target); await progress(entry.bytes) }
+                    else { try await store.download(id: object.id, bytes: entry.bytes, to: target, progress: progress) }
+                    let (size, hash) = try FrameBackup.digestFile(target)
+                    guard size == entry.bytes, hash == entry.sha256 else { throw FilmError.message("Downloaded backup file failed checksum verification.") }
+                }
+            }
+            try await group.waitForAll()
         }
         let frame = try JSONDecoder().decode(Frame.self, from: Data(contentsOf: stage.appending(path: "frame.json")))
         guard frame.id == header.frameID, frame.originalAvailable == header.originalIncluded else { throw FilmError.message("The frame record does not match the Drive backup.") }

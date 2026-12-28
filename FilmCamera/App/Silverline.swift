@@ -1928,7 +1928,7 @@ private struct FrameView: View {
                 .frame(maxWidth: .infinity)
                 .background(.black)
             if sync.state(id) == .downloading {
-                HStack { ProgressView(); Text("Downloading from Google Drive…") }
+                DownloadProgress(download: sync.downloads[id])
             } else {
                 Label("This frame is in Google Drive. Download it to view the full scan, develop or export it.", systemImage: "icloud")
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -1952,7 +1952,7 @@ private struct FrameView: View {
                 .frame(maxWidth: .infinity)
                 .background(.black)
             if sync.state(id) == .downloading {
-                HStack { ProgressView(); Text("Downloading from Google Drive…") }
+                DownloadProgress(download: sync.downloads[id])
             } else if sync.canDownloadFreed(frame) {
                 Label("The full \(frame.input == .video ? "film" : "scan") is in Google Drive.", systemImage: "icloud")
                     .font(.subheadline)
@@ -2728,3 +2728,20 @@ private struct Microscope: View {
     }
 }
 #endif
+
+/// How much of a frame has arrived from Google Drive.
+private struct DownloadProgress: View {
+    let download: DriveSync.Download?
+
+    var body: some View {
+        if let download, download.total > 0 {
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView(value: Double(min(download.received, download.total)), total: Double(download.total))
+                Text("Downloading from Google Drive · \(download.received.formatted(.byteCount(style: .file))) of \(download.total.formatted(.byteCount(style: .file)))")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+        } else {
+            HStack { ProgressView(); Text("Downloading from Google Drive…") }
+        }
+    }
+}

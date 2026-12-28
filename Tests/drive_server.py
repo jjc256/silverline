@@ -2,15 +2,15 @@
 
 Prints its port. Names starting with these words fail once: drop (connection closes halfway),
 busy (503), limited (403 rate limit), expire (drops halfway, then forgets the session).
-GET /stats reports what arrived. DRIVE_LATENCY adds seconds to every reply, and DRIVE_RATE limits
+A download of a name starting with cut closes halfway through one part. GET /stats reports what arrived. DRIVE_LATENCY adds seconds to every reply, and DRIVE_RATE limits
 all connections together to that many bytes per second.
 """
 import hashlib, json, os, re, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 lock = threading.Lock()
-files, sessions, failed = {}, {}, set()
-stats = {"received": 0, "opened": 0, "resumed": 0, "tokens_on_session": 0}
+files, contents, sessions, failed = {}, {}, {}, set()
+stats = {"received": 0, "opened": 0, "resumed": 0, "tokens_on_session": 0, "sent": 0}
 latency = float(os.environ.get("DRIVE_LATENCY", "0"))
 rate = float(os.environ.get("DRIVE_RATE", "0"))
 link = {"free": 0.0}
@@ -54,13 +54,40 @@ class Handler(BaseHTTPRequestHandler):
                 "createdTime": "2026-01-01T00:00:00.000Z"}
         with lock:
             files[item["id"]] = item
+            contents[item["id"]] = data
         return item
 
     def do_GET(self):
         if self.path == "/stats":
             return self.reply(200, {**stats, "files": len(files), "names": [f["name"] for f in files.values()]})
         item = files.get(self.path.split("?")[0].rsplit("/", 1)[-1])
+        if item and "alt=media" in self.path:
+            return self.media(item)
         self.reply(200, {**item, "trashed": False}) if item else self.reply(404, {})
+
+    def media(self, item):
+        time.sleep(latency)
+        data = contents[item["id"]]
+        span = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+        if span:
+            first, last = int(span[1]), min(int(span[2]), len(data) - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
+            data = data[first:last + 1]
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        cut = self.first(item["name"], "cut")
+        if cut:
+            data = data[:len(data) // 2]
+        pace(len(data))
+        with lock:
+            stats["sent"] += len(data)
+        self.wfile.write(data)
+        if cut:
+            self.close_connection = True
+            self.connection.close()
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))

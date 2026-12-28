@@ -121,6 +121,11 @@ enum FrameSync: Equatable, Sendable {
     private var deleted: Set<UUID>
     /// Names this installation in the versions it makes, so another device's can be told apart.
     private let device: String
+    /// Frames being downloaded and how much has arrived. Kept apart from `states`, which
+    /// every pass rewrites.
+    private(set) var downloads: [UUID: Download] = [:]
+    struct Download { var received: Int64 = 0, total: Int64 = 0 }
+    @ObservationIgnored private var downloading: [UUID: Task<Void, Never>] = [:]
     /// When a frame confirmed in Drive was first missing from it.
     private var missing: [UUID: Date] = [:]
     private let monitor = NWPathMonitor()
@@ -165,6 +170,7 @@ enum FrameSync: Equatable, Sendable {
     var backedUp: Int { states.values.filter { $0 == .synced || $0 == .driveOnly }.count }
 
     func state(_ id: UUID) -> FrameSync? {
+        if downloads[id] != nil { return .downloading }
         if let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly, states[id] != .downloading { return .driveOnly }
         return states[id]
     }
@@ -335,6 +341,8 @@ enum FrameSync: Equatable, Sendable {
             let directory = library.directory
             var work: [(Frame, String)] = []
             for frame in library.frames {
+                // The download settles its frame and starts another pass.
+                if downloads[frame.id] != nil { continue }
                 if frame.driveOnly { states[frame.id] = .driveOnly; continue }
                 if deleted.contains(frame.id) || missing[frame.id] != nil { states[frame.id] = nil; continue }
                 if frame.state == .developing || frame.state == .queued || library.active == frame.id {
@@ -413,7 +421,7 @@ enum FrameSync: Equatable, Sendable {
                     guard again, account != nil, !uploadsFailing else { break }
                     again = false
                     round = library.frames.compactMap { frame in
-                        guard !frame.driveOnly, !deleted.contains(frame.id), !uploading.contains(frame.id),
+                        guard !frame.driveOnly, downloads[frame.id] == nil, !deleted.contains(frame.id), !uploading.contains(frame.id),
                               frame.state != .developing, frame.state != .queued, library.active != frame.id else { return nil }
                         let record = Self.record(frame)
                         guard tried[frame.id] != record, confirmed[frame.id.uuidString]?.record != record else { return nil }
@@ -539,7 +547,7 @@ enum FrameSync: Equatable, Sendable {
     private func takeNewer(_ snapshot: DriveLibrary, backup: DriveFrameBackup) async {
         guard uploadsAllowed else { return }
         let directory = library.directory
-        for frame in library.frames where !frame.driveOnly && !deleted.contains(frame.id) && !viewing.contains(frame.id) && library.canReplace(frame.id) {
+        for frame in library.frames where !frame.driveOnly && downloads[frame.id] == nil && !deleted.contains(frame.id) && !viewing.contains(frame.id) && library.canReplace(frame.id) {
             let id = frame.id, record = Self.record(frame)
             guard let known = confirmed[id.uuidString], known.record == record,
                   let version = snapshot.newer(frame, than: known.version, device: device) else { continue }
@@ -741,12 +749,25 @@ enum FrameSync: Equatable, Sendable {
         }
     }
 
-    /// Restores the files of a Drive-only or freed frame to this device.
+    /// Restores the files of a Drive-only or freed frame to this device. A frame downloads
+    /// once at a time, and continues when its screen closes.
     func download(_ id: UUID) async {
+        if let current = downloading[id] { return await current.value }
         guard let backup = backup() else { library.notice = "Sign in to Google Drive first."; return }
         guard let frame = library.frames.first(where: { $0.id == id }), frame.driveOnly || frame.freed, states[id] != .downloading else { return }
-        let before = states[id]
-        states[id] = .downloading
+        downloads[id] = Download()
+        let task = Task {
+            await fetch(frame, backup: backup)
+            downloads[id] = nil
+            downloading[id] = nil
+            kick()
+        }
+        downloading[id] = task
+        await task.value
+    }
+
+    private func fetch(_ frame: Frame, backup: DriveFrameBackup) async {
+        let id = frame.id, before = states[id]
         let directory = library.directory
         let stage = directory.appending(path: ".download-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
@@ -767,8 +788,16 @@ enum FrameSync: Equatable, Sendable {
                 guard version != nil else { throw FilmError.message("Wait for this frame to finish backing up, then download it.") }
             }
             guard let snapshot, let version else { throw FilmError.message("This frame's backup is incomplete in Google Drive.") }
-            let record = try await backup.restore(version, in: snapshot, to: stage)
-            if !frame.driveOnly {
+            downloads[id]?.total = version.header.payloadBytes
+            let record = try await backup.restore(version, in: snapshot, to: stage) { bytes in
+                await MainActor.run { self.downloads[id]?.received += bytes }
+            }
+            if frame.driveOnly {
+                // Another device's newer version may have arrived meanwhile.
+                guard library.frames.first(where: { $0.id == id })?.driveVersion == frame.driveVersion else {
+                    throw FilmError.message("This frame changed while it was downloading. Try again.")
+                }
+            } else {
                 guard let latest = library.frames.first(where: { $0.id == id }), Self.record(latest) == Self.record(frame) else {
                     throw FilmError.message("This frame changed while it was downloading. Try again.")
                 }
@@ -779,7 +808,6 @@ enum FrameSync: Equatable, Sendable {
             states[id] = frame.driveOnly ? .driveOnly : before
             library.notice = error.localizedDescription
         }
-        kick()
     }
 
     /// Turns frames clockwise in 90° steps. Files that are only in Drive are downloaded first,

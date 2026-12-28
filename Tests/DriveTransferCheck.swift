@@ -3,7 +3,7 @@ import Foundation
 /// Runs the real upload client against Tests/drive_server.py: large and small uploads,
 /// dropped connections, busy replies, expired sessions, and an app relaunch mid-upload.
 @main struct DriveTransferCheck {
-    struct Stats: Decodable { let received: Int, opened: Int, resumed: Int, tokens_on_session: Int, files: Int, names: [String] }
+    struct Stats: Decodable { let received: Int, opened: Int, resumed: Int, tokens_on_session: Int, files: Int, sent: Int, names: [String] }
 
     static func main() async throws {
         let host = URL(string: "http://127.0.0.1:\(CommandLine.arguments[1])")!
@@ -97,8 +97,26 @@ import Foundation
         changed.sha = String(repeating: "0", count: 64)
         do { _ = try await send(api, "changed", changed); preconditionFailure("A changed file was accepted.") } catch {}
 
+        // Downloads arrive exactly, report every byte once, and a drop repeats only its own part.
+        actor Counter { var bytes: Int64 = 0; func add(_ count: Int64) { bytes += count } }
+        for (name, size) in [("whole", large + 12_345), ("cut", large), ("tiny", 1)] {
+            let source = try make(name, size), stored = try await send(api, name, source)
+            let target = root.appending(path: name + "-back"), counter = Counter()
+            before = try await stats()
+            try await api.download(id: stored.id, bytes: source.bytes, to: target) { await counter.add($0) }
+            after = try await stats()
+            let counted = await counter.bytes
+            let arrived = try FrameBackup.digest(Data(contentsOf: target))
+            precondition(arrived == source.sha, "\(name) did not arrive exactly.")
+            precondition(counted == source.bytes, "\(name) reported \(counted) of \(source.bytes) bytes.")
+            precondition(after.sent - before.sent <= size + (name == "cut" ? 1 << 20 : 0), "\(name) was downloaded again: \(after.sent - before.sent) bytes.")
+            if name == "cut" { precondition(after.sent - before.sent == size + (1 << 20), "The connection was not dropped.") }
+        }
+        do { try await api.download(id: "gone", bytes: 10, to: root.appending(path: "gone")) { _ in }; preconditionFailure("A missing file was accepted.") }
+        catch { precondition(error.localizedDescription.contains("missing")) }
+
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: store.path).filter { $0.hasSuffix(".tail") }
         precondition(leftovers.isEmpty, "Temporary files were left behind.")
-        print("Passed: large and small uploads, retry when busy or limited, resume after a drop, expired sessions, lost replies, resume after relaunch, a restarted queue, refusals, and changed files.")
+        print("Passed: large and small uploads, retry when busy or limited, resume after a drop, expired sessions, lost replies, resume after relaunch, a restarted queue, refusals, changed files, and downloads with exact progress that survive a drop.")
     }
 }
