@@ -541,13 +541,17 @@ import simd
         func rate(_ t: Double) -> SIMD3<Double> {
             SIMD3(0.10 * sin(19 * t) + 0.05 * sin(37 * t + 1), 0.12 * sin(23 * t + 2) + 0.05 * sin(41 * t), 0.05 * sin(17 * t + 3))
         }
+        // In bright light the match falls after the timestamp, as measured on real takes.
+        for (shutter, expected) in [(1.0 / 4700, -0.0044), (0.01, 0.0005), (1.0 / 30, 0.0122)] as [(Double?, Double)] + [(nil, VideoGyroTrack.frameLead)] {
+            guard abs(VideoGyroTrack.frameLead(shutter: shutter) - expected) < 0.001 else { throw FilmError.message("The gyroscope timing ignores the shutter.") }
+        }
         let times = (0..<frames).map { Double($0) / 24 }
         let track = VideoGyroTrack(horizontalFieldOfView: 70, samples: (-20...420).map {
             let t = Double($0) / 100, r = rate(t)
             return .init(time: t, x: r.x, y: r.y, z: r.z)
         })
         for (held, trueLead, trueReadout, cancelled) in [(level, 0.012, 0.0, 0.0), (level, 0.020, 0.010, 0.0), (recipe, 0.012, -0.010, 0.0),
-                                                         (level, 0.012, 0.010, 0.7)] {
+                                                         (level, 0.012, 0.010, 0.7), (level, -0.0045, 0.0, 0.0)] {
             guard let lens = track.lens(recipe: held, zoom: 1, size: size) else { throw FilmError.message("No lens geometry.") }
             // Integrate the camera's direction finely, on the gyroscope's clock.
             var directions = [simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)]

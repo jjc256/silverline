@@ -922,7 +922,7 @@ extension Developer {
                 await progress(.init(stage: "Analyzing camera motion", tiles: 0, total: total,
                                      tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 stabilization = try await VideoStabilization.analyze(movie: original, recipe: recipe,
-                    digitalZoom: recipe.widestZoom(initial: frame.capture.digitalZoomFactor ?? 1), frameLimit: total) { analyzed in
+                    digitalZoom: recipe.widestZoom(initial: frame.capture.digitalZoomFactor ?? 1), shutter: frame.capture.seconds, frameLimit: total) { analyzed in
                     await progress(.init(stage: "Analyzing camera motion", tiles: analyzed, total: total,
                                          tileHeight: 0, elapsed: Date().timeIntervalSince(start)))
                 }

@@ -729,9 +729,16 @@ struct VideoGyroSample: Codable, Sendable {
 struct VideoGyroTrack: Codable, Sendable {
     let horizontalFieldOfView: Double
     let samples: [VideoGyroSample]
-    /// How long before its timestamp a frame matches the gyroscope, measured on iPhone 17 Pro recordings.
-    /// The stabilizer refines this for each take, since it moves with the shutter speed.
+    /// How long before its timestamp a frame matches the gyroscope, in recordings at 1/30 s.
     static let frameLead = 0.012
+
+    /// A frame matches the gyroscope halfway through its exposure, so a short shutter moves the
+    /// match past the timestamp. iPhone 17 Pro rear recordings from 1/4700 s to 1/30 s agree within
+    /// 1 ms. The stabilizer refines this for each take.
+    static func frameLead(shutter: Double?) -> Double {
+        guard let shutter, shutter > 0, shutter <= 0.05 else { return frameLead }
+        return shutter / 2 - 0.0045
+    }
 
     /// Trapezoidal integration between adjacent video presentation timestamps.
     func rotation(from start: Double, to end: Double) -> SIMD3<Double>? {
@@ -1044,7 +1051,7 @@ struct VideoStabilization: Sendable {
     /// Steadies a take from its gyroscope readings, adding the image shift the gyroscope can't see.
     /// `matches[i]` and `visual[i]` link frame i + 1 to frame i. `visual` fills gaps in the readings.
     static func steady(matches: [[VideoMatch]], visual: [VideoPose?], motion: VideoGyroTrack, recipe: VideoRecipe,
-                       lens: VideoLens, times: [Double], size: CGSize) -> VideoStabilization? {
+                       lens: VideoLens, times: [Double], size: CGSize, shutter: Double? = nil) -> VideoStabilization? {
         let steps = 0..<max(0, times.count - 1)
         guard matches.count == steps.count, visual.count == steps.count else { return nil }
         func turns(_ lead: Double) -> [SIMD3<Double>?] {
@@ -1053,15 +1060,16 @@ struct VideoStabilization: Sendable {
         func shifts(_ turns: [SIMD3<Double>?]) -> [(shift: SIMD2<Double>, inliers: [Int])?] {
             steps.map { i in turns[i].flatMap { shift(matches[i], turn: $0, lens: lens, size: size) } }
         }
-        var gyro = turns(VideoGyroTrack.frameLead)
+        let usual = VideoGyroTrack.frameLead(shutter: shutter)
+        var gyro = turns(usual)
         guard gyro.contains(where: { $0 != nil }) else { return nil }
         var found = shifts(gyro)
         let seen = steps.map { i -> SIMD2<Double>? in
             guard let turn = gyro[i], let shift = found[i]?.shift else { return nil }
             return lens.center(turn) + shift
         }
-        let lead = Self.lead(seen: seen) { turns($0).map { $0.map(lens.center) } }
-        if lead != VideoGyroTrack.frameLead {
+        let lead = Self.lead(seen: seen, usual: usual) { turns($0).map { $0.map(lens.center) } }
+        if lead != usual {
             gyro = turns(lead)
             found = shifts(gyro)
         }
@@ -1228,10 +1236,10 @@ struct VideoStabilization: Sendable {
 
     /// Finds how far frames trail the gyroscope by sliding its shake along the picture's. Keeps the
     /// usual value if the take is too still, or if optical stabilization hides most of the shake.
-    static func lead(seen: [SIMD2<Double>?], motion: (Double) -> [SIMD2<Double>?]) -> Double {
+    static func lead(seen: [SIMD2<Double>?], usual: Double = VideoGyroTrack.frameLead, motion: (Double) -> [SIMD2<Double>?]) -> Double {
         let picture = shake(seen)
-        var best = VideoGyroTrack.frameLead, bestMatch = 0.8
-        for milliseconds in 0...30 {
+        var best = usual, bestMatch = 0.8
+        for milliseconds in -12...30 {
             let lead = Double(milliseconds) / 1000
             let gyro = shake(motion(lead))
             var count = 0.0, pictures = 0.0, gyros = 0.0, both = 0.0
@@ -1323,7 +1331,7 @@ struct VideoStabilization: Sendable {
 
     /// Decode only small log-luma proxies in a separate prepass. Avoid allocating
     /// the full RGB scene or developing any emulsion layers during analysis.
-    static func analyze(movie: URL, recipe: VideoRecipe, digitalZoom: Double, frameLimit: Int,
+    static func analyze(movie: URL, recipe: VideoRecipe, digitalZoom: Double, shutter: Double? = nil, frameLimit: Int,
                         progress: @Sendable (Int) async -> Void) async throws -> VideoStabilization? {
         let asset = AVURLAsset(url: movie)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
@@ -1369,7 +1377,7 @@ struct VideoStabilization: Sendable {
         if reader.status == .failed { throw reader.error ?? FilmError.message("Video motion analysis stopped early.") }
         guard times.count > 1, size.width > 0, size.height > 0 else { return nil }
         if let motion = recipe.motion, let lens,
-           let steadied = steady(matches: matched, visual: visuals, motion: motion, recipe: recipe, lens: lens, times: times, size: size) {
+           let steadied = steady(matches: matched, visual: visuals, motion: motion, recipe: recipe, lens: lens, times: times, size: size, shutter: shutter) {
             return steadied
         }
         var path = [VideoPose.zero], sections = [0]
@@ -1393,14 +1401,23 @@ struct VideoStabilization: Sendable {
         guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
         let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-        let factor = min(1, 480 / Double(max(w, h)))
+        // Zoomed takes keep only the middle, which needs as many pixels as a whole frame.
+        let factor = min(1, 480 * max(1, zoom) / Double(max(w, h)))
         let width = max(2, Int(Double(w) * factor)), height = max(2, Int(Double(h) * factor))
         var data = Data(count: width * height)
         data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             let dest = bytes.bindMemory(to: UInt8.self)
+            // Average every pixel, since skipping some makes edges crawl as the picture moves.
+            let columns = (0...width).map { $0 * w / width }
+            var sums = [Int](repeating: 0, count: width)
             for y in 0..<height {
-                let src = (base + (y * h / height) * stride).assumingMemoryBound(to: UInt16.self)
-                for x in 0..<width { dest[y * width + x] = UInt8(src[x * w / width] >> 8) }
+                let rows = (y * h / height)..<max(y * h / height + 1, (y + 1) * h / height)
+                for x in 0..<width { sums[x] = 0 }
+                for row in rows {
+                    let src = (base + row * stride).assumingMemoryBound(to: UInt16.self)
+                    for x in 0..<width { for column in columns[x]..<columns[x + 1] { sums[x] += Int(src[column]) } }
+                }
+                for x in 0..<width { dest[y * width + x] = UInt8(sums[x] / (256 * rows.count * (columns[x + 1] - columns[x]))) }
             }
         }
         let gray = CIImage(bitmapData: data, bytesPerRow: width, size: .init(width: width, height: height),
